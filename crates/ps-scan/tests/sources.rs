@@ -593,3 +593,132 @@ fn scenario_sources_source_added_before_the_fix_gains_its_identity() {
     };
     assert_eq!(without_ids(record()), without_ids(after));
 }
+
+fn status_of(e: &Env, id: ps_model::SourceId) -> SourceStatus {
+    e.s()
+        .refresh_sources()
+        .expect("refresh")
+        .into_iter()
+        .find(|s| s.id == id)
+        .expect("source")
+        .status
+}
+
+#[test]
+fn scenario_sources_reconnected_source_goes_online_on_refresh() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let e = env();
+    let id = e.add(&root);
+    let away = tmp.path().join("away");
+    ps_fixtures::scratch::rename(&root, &away).expect("unplug");
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    // Still offline, and still offline on a second look.
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    ps_fixtures::scratch::rename(&away, &root).expect("replug");
+    assert_eq!(status_of(&e, id), SourceStatus::Online);
+}
+
+#[test]
+fn scenario_sources_empty_mount_point_of_another_volume_stays_offline() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let uuid = std::sync::Arc::new(parking_lot::Mutex::new(Some("drive-1".to_string())));
+    let probe = uuid.clone();
+    let e = env_with(ps_scan::ScanOptions {
+        volume_uuid: Some(std::sync::Arc::new(move |_: &Path| probe.lock().clone())),
+        ..ps_scan::ScanOptions::default()
+    });
+    let id = e.add(&root);
+    // The recorded volume is the one the probe reported at add time.
+    let w = e.s().catalog().writer();
+    w.submit(ps_catalog::Command::SetVolumeIdentity {
+        source: id,
+        volume_uuid: Some("drive-1".into()),
+        device_hint: None,
+    })
+    .expect("submit");
+    w.flush().expect("flush");
+    let recorded = e.readers().sources().expect("records")[0]
+        .volume_uuid
+        .clone();
+    if recorded.as_deref() != Some("drive-1") {
+        // The platform recorded its own UUID first; make the probe agree with it.
+        *uuid.lock() = recorded;
+    }
+    assert_eq!(status_of(&e, id), SourceStatus::Online);
+    // A folder is there, but it is another volume's (an empty mount point).
+    *uuid.lock() = Some("another-drive".into());
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+}
+
+#[test]
+fn scenario_sources_reconnected_source_can_be_scanned() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let e = env();
+    let id = e.add(&root);
+    let away = tmp.path().join("away");
+    ps_fixtures::scratch::rename(&root, &away).expect("unplug");
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    ps_fixtures::scratch::rename(&away, &root).expect("replug");
+    // No refresh: starting the scan checks the root itself.
+    completed(&e.scan(&[id]));
+    assert_eq!(
+        e.s().sources().expect("sources")[0].status,
+        SourceStatus::Online
+    );
+    assert!(!e.files(id).is_empty(), "its files were scanned");
+}
+
+#[test]
+fn scenario_sources_hung_root_is_offline_within_the_limit() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hung = small_drive(tmp.path(), "nas");
+    let fine = small_drive(tmp.path(), "usb");
+    let limit = std::time::Duration::from_millis(300);
+    let e = env_with(ps_scan::ScanOptions {
+        online_check_timeout: limit,
+        ..ps_scan::ScanOptions::default()
+    });
+    let hung_id = e.add(&hung);
+    let fine_id = e.add(&fine);
+    e.instr
+        .stall_stat(&e.root(hung_id), std::time::Duration::from_secs(3));
+    let started = std::time::Instant::now();
+    let list = e.s().refresh_sources().expect("refresh");
+    let took = started.elapsed();
+    assert!(
+        took >= limit && took < std::time::Duration::from_secs(2),
+        "{took:?}"
+    );
+    let status = |id| list.iter().find(|s| s.id == id).expect("source").status;
+    assert_eq!(status(hung_id), SourceStatus::Offline);
+    assert_eq!(status(fine_id), SourceStatus::Online);
+}
+
+#[test]
+fn scenario_sources_hung_root_is_not_checked_twice() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hung = small_drive(tmp.path(), "nas");
+    let e = env_with(ps_scan::ScanOptions {
+        online_check_timeout: std::time::Duration::from_millis(100),
+        ..ps_scan::ScanOptions::default()
+    });
+    let id = e.add(&hung);
+    e.instr
+        .stall_stat(&e.root(id), std::time::Duration::from_millis(1500));
+    e.instr.reset();
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    assert_eq!(e.instr.stat_count(), 1);
+    // Asked again while the first check is stuck: offline at once, no second stat.
+    let again = std::time::Instant::now();
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    assert!(again.elapsed() < std::time::Duration::from_millis(80));
+    assert_eq!(e.instr.stat_count(), 1, "no second check was started");
+    // The stuck check has returned, so the next refresh asks again (one new stat).
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+    e.instr.reset();
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    assert_eq!(e.instr.stat_count(), 1);
+}

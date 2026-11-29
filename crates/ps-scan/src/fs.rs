@@ -118,6 +118,7 @@ impl SourceFs {
     pub fn metadata(&self, path: &Path) -> io::Result<Metadata> {
         if let Some(i) = &self.instr {
             i.stats.fetch_add(1, Ordering::Relaxed);
+            i.stall(path);
         }
         std::fs::metadata(path)
     }
@@ -516,6 +517,8 @@ pub struct Instrumentation {
     remap_index: Mutex<Option<fn(u64) -> u64>>,
     /// Added to every reported modification time ([`Instrumentation::shift_mtime`]).
     mtime_shift: std::sync::atomic::AtomicI64,
+    /// Paths whose `stat` stalls this long, simulating an unreachable network mount ([`Instrumentation::stall_stat`]).
+    stalls: Mutex<Vec<(PathBuf, std::time::Duration)>>,
 }
 
 impl Instrumentation {
@@ -547,6 +550,24 @@ impl Instrumentation {
     /// Apply `f` to every inode number a listing or `fstat` reports: a remount that hands out new numbers.
     pub fn remap_file_index(&self, f: fn(u64) -> u64) {
         *self.remap_index.lock() = Some(f);
+    }
+
+    /// Make every `stat` of `path` take `for_` longer: an unreachable network mount (ADR-0136).
+    pub fn stall_stat(&self, path: &Path, for_: std::time::Duration) {
+        self.stalls.lock().push((path.to_path_buf(), for_));
+    }
+
+    /// Sleep when `stall_stat` named `path`.
+    fn stall(&self, path: &Path) {
+        let d = self
+            .stalls
+            .lock()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, d)| *d);
+        if let Some(d) = d {
+            std::thread::sleep(d);
+        }
     }
 
     /// Add `ns` to every modification time a listing or `fstat` reports: FAT's zone shift after a remount.

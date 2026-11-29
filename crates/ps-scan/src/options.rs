@@ -14,6 +14,12 @@ use crate::memory::{DEFAULT_DECODE_MEMORY_CAP, DEFAULT_MEMORY_CAP};
 /// Decides a source root's device class (default: [`crate::source::volume_info`]).
 pub type DeviceClassFn = Arc<dyn Fn(&Path) -> DeviceClass + Send + Sync>;
 
+/// The volume UUID of a folder (tests inject a drive swap).
+pub type VolumeUuidFn = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+
+/// How long a source's root check waits for an answer by default (ADR-0136).
+pub const ONLINE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Resolves the poster-frame tool available now (ADR-0114: the configured one when it is a file, else `ffmpeg` on
 /// `PATH`).
 pub type PosterToolFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -76,6 +82,10 @@ pub struct ScanOptions {
     /// How long after the catalog opens the background shot-quality fill starts (ADR-0135); `None` never starts
     /// it (the end of every scan still scores what it thumbed).
     pub shot_quality_delay: Option<std::time::Duration>,
+    /// How long checking whether a source's root is reachable waits before counting it offline (ADR-0136).
+    pub online_check_timeout: Duration,
+    /// Overrides the volume UUID the online check compares with the recorded one (tests).
+    pub volume_uuid: Option<VolumeUuidFn>,
 }
 
 impl Default for ScanOptions {
@@ -102,6 +112,8 @@ impl Default for ScanOptions {
             decoders: Arc::new(ps_media::Decoders::none()),
             generations: ps_media::decoders::GENERATIONS,
             shot_quality_delay: Some(std::time::Duration::from_secs(10)),
+            online_check_timeout: ONLINE_CHECK_TIMEOUT,
+            volume_uuid: None,
         }
     }
 }

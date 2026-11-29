@@ -39,7 +39,10 @@ pub mod walk;
 pub use control::{Cancelled, Control, ControlState};
 pub use error::{Result, ScanError};
 pub use fs::{Instrumentation, SourceFs};
-pub use options::{DeviceClassFn, PosterToolFn, ScanOptions, default_cpu_threads};
+pub use options::{
+    DeviceClassFn, ONLINE_CHECK_TIMEOUT, PosterToolFn, ScanOptions, VolumeUuidFn,
+    default_cpu_threads,
+};
 pub use pipeline::{CHUNK, undecoded_from};
 pub use post::{GroupEngine, RegroupReport};
 pub use report::{RunSummary, SourceSummary};

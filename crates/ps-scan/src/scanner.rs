@@ -129,6 +129,8 @@ pub struct Scanner {
     /// The background shot-quality fill (ADR-0135) and the flag that ends it.
     shot_fill: Mutex<Option<std::thread::JoinHandle<()>>>,
     shot_fill_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Roots whose online check has not returned (ADR-0136).
+    checking: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
 }
 
 impl std::fmt::Debug for Scanner {
@@ -144,6 +146,27 @@ impl std::fmt::Debug for Scanner {
 /// without a poster-frame tool) get the placeholder reason and generation their stored thumbnail records, or "no
 /// poster-frame tool" when it records none (0.2.0), so their tiles say why and the No preview filter and counts
 /// list them. Videos with a poster frame are left as they are; only the placeholders' records are read in full.
+/// The online check itself: the root is a folder and, when a volume UUID was recorded and one is found now, they match.
+/// An empty mount point left behind by an unplugged drive is not the drive.
+fn root_is_online(
+    fs: &crate::fs::SourceFs,
+    root: &Path,
+    want: Option<&str>,
+    probe: Option<&(dyn Fn(&Path) -> Option<String> + Send + Sync)>,
+) -> bool {
+    if !fs.metadata(root).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let now = match probe {
+        Some(p) => p(root),
+        None => source::volume_info(root).uuid,
+    };
+    match (want, now) {
+        (Some(want), Some(now)) => want == now,
+        _ => true,
+    }
+}
+
 fn mark_video_placeholders(catalog: &Catalog, thumbs: &ThumbStore) -> ps_catalog::Result<()> {
     let task = ps_catalog::previews::VIDEO_PLACEHOLDER_TASK;
     let r = catalog.read();
@@ -245,6 +268,7 @@ impl Scanner {
         Ok(Scanner {
             shot_fill: Mutex::new(shot_fill),
             shot_fill_stop,
+            checking: Arc::default(),
             catalog,
             thumbs,
             opts: Mutex::new(opts),
@@ -452,30 +476,75 @@ impl Scanner {
         })
     }
 
-    /// Whether a source's root is reachable and is the same volume it was.
-    fn online(&self, r: &SourceRecord) -> bool {
-        let root = path_from_bytes(&r.root);
-        if !self.options().fs.metadata(&root).is_ok_and(|m| m.is_dir()) {
-            return false;
+    /// Whether each source's root is reachable and is the same volume it was (ADR-0006), waiting at most
+    /// [`ScanOptions::online_check_timeout`] for the answers (ADR-0136). No answer means offline. Every root runs on
+    /// its own thread and all are waited for against one deadline, so a refresh takes at most the limit however many
+    /// mounts hang. A root whose earlier check has not returned is offline without another thread (a hung mount
+    /// leaves one parked thread, not one per refresh).
+    fn online_all(&self, records: &[SourceRecord]) -> Vec<bool> {
+        let opts = self.options();
+        let deadline = Instant::now() + opts.online_check_timeout;
+        let mut pending = Vec::with_capacity(records.len());
+        for r in records {
+            let root = path_from_bytes(&r.root);
+            if !self.checking.lock().insert(root.clone()) {
+                pending.push(None);
+                continue;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let checking = self.checking.clone();
+            let (fs, want, probe) = (
+                opts.fs.clone(),
+                r.volume_uuid.clone(),
+                opts.volume_uuid.clone(),
+            );
+            let spawned = std::thread::Builder::new()
+                .name("source-online-check".into())
+                .spawn({
+                    let root = root.clone();
+                    move || {
+                        let up = root_is_online(&fs, &root, want.as_deref(), probe.as_deref());
+                        checking.lock().remove(&root);
+                        let _ = tx.send(up);
+                    }
+                });
+            if spawned.is_err() {
+                self.checking.lock().remove(&root);
+                pending.push(None);
+                continue;
+            }
+            pending.push(Some(rx));
         }
-        // An empty mount point left behind by an unplugged drive is not the drive.
-        match (&r.volume_uuid, source::volume_info(&root).uuid) {
-            (Some(want), Some(now)) => *want == now,
-            _ => true,
-        }
+        pending
+            .into_iter()
+            .map(|rx| {
+                rx.and_then(|rx| {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .ok()
+                })
+                .unwrap_or(false)
+            })
+            .collect()
     }
 
     /// Re-check every source's root and record online/offline (ADR-0006). Offline sources keep their
     /// files, metadata and thumbnails.
     pub fn refresh_sources(&self) -> Result<Vec<SourceInfo>> {
         let mut changed = false;
-        for r in self.records()? {
-            let status = if self.online(&r) {
+        let records = self.records()?;
+        let up = self.online_all(&records);
+        // An observer (another process owns the catalog, as for the CLI's read-only commands) cannot record a
+        // status; it reports the fresh one without storing it.
+        let observer = self.catalog.is_observer();
+        let mut fresh = HashMap::new();
+        for (r, up) in records.into_iter().zip(up) {
+            let status = if up {
                 SourceStatus::Online
             } else {
                 SourceStatus::Offline
             };
-            if status != r.status {
+            fresh.insert(r.id, status);
+            if status != r.status && !observer {
                 self.catalog.writer().submit(Command::SetSourceStatus {
                     source: r.id,
                     status,
@@ -486,7 +555,13 @@ impl Scanner {
         if changed {
             self.catalog.writer().flush()?;
         }
-        self.sources()
+        let mut infos = self.sources()?;
+        for s in &mut infos {
+            if let Some(status) = fresh.get(&s.id) {
+                s.status = *status;
+            }
+        }
+        Ok(infos)
     }
 
     /// Re-link a source to a new root, confirmed only when the sampled content fingerprint matches
@@ -796,9 +871,9 @@ impl Scanner {
         self.refresh_poster_tool();
         let opts = self.options();
         let mut sources = Vec::with_capacity(records.len());
-        for r in &records {
+        let ups = self.online_all(&records);
+        for (r, online) in records.iter().zip(ups) {
             let root = path_from_bytes(&r.root);
-            let online = self.online(r);
             if !online && r.status == SourceStatus::Online {
                 self.catalog.writer().submit(Command::SetSourceStatus {
                     source: r.id,

@@ -1628,3 +1628,24 @@ fn scenario_cli_best_of_export_from_the_cli() {
     let text = String::from_utf8(ok(data.path(), &["report"]).stdout).unwrap();
     assert!(text.contains("not picked"), "{text}");
 }
+
+/// `sources` asks every root again on each call (ADR-0136): a drive plugged in since the last call lists online.
+#[test]
+fn scenario_cli_sources_list_rechecks_every_source() {
+    let data = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("drive");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), b"x").unwrap();
+    ok(data.path(), &["sources", "add", root.to_str().unwrap()]);
+    let status = || {
+        let list = json(&ok(data.path(), &["--json", "sources", "list"]));
+        list["data"][0]["status"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(status(), "online");
+    let away = tmp.path().join("away");
+    std::fs::rename(&root, &away).unwrap();
+    assert_eq!(status(), "offline");
+    std::fs::rename(&away, &root).unwrap();
+    assert_eq!(status(), "online");
+}
