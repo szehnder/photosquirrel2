@@ -145,6 +145,15 @@ fn register_commands(cx: &mut App) {
         ]),
         CommandMeta::new("Library", "Add Source…", AddSource)
             .keywords(&["folder", "drive", "import"]),
+        CommandMeta::new("Library", "Refresh sources", RefreshSources).keywords(&[
+            "online",
+            "offline",
+            "reconnect",
+            "drive",
+            "nas",
+            "usb",
+            "check",
+        ]),
         CommandMeta::new("Library", "Rescan All Sources", Rescan)
             .keywords(&["scan", "refresh", "update"]),
         CommandMeta::new("Library", "Resume Interrupted Scan", ResumeScan).keywords(&["continue"]),

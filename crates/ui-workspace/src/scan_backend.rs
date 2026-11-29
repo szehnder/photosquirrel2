@@ -610,6 +610,8 @@ impl ScanBackend for CatalogBackend {
     fn sources(&self) -> anyhow::Result<Vec<SourceRow>> {
         let scan = self.scan()?;
         let infos = scan.refresh_sources()?;
+        // The Library reads source status through its own cache: a changed mark shows on the next query.
+        self.refresh_sources();
         let runs = scan.runs()?;
         let mut out = Vec::with_capacity(infos.len());
         for s in infos {
@@ -1124,6 +1126,10 @@ pub struct DemoBackend {
     /// An operation holding the operations lock ("an export"): every start is refused with it, as the real engine
     /// refuses one during an export or a cleanup (tests).
     pub start_busy: Mutex<Option<String>>,
+    /// `sources` calls received (tests of re-checks).
+    pub sources_calls: std::sync::atomic::AtomicUsize,
+    /// Every `sources` call blocks this long first, as a root check that waits on a network mount (tests; a real sleep).
+    pub sources_delay: Mutex<std::time::Duration>,
 }
 
 /// An in-memory cleanup run for [`DemoBackend`]: selecting and discarding change only these rows.
@@ -1276,6 +1282,8 @@ impl DemoBackend {
             never_scanned: Mutex::new(Vec::new()),
             add_delay: Mutex::new(std::time::Duration::ZERO),
             start_busy: Mutex::new(None),
+            sources_calls: std::sync::atomic::AtomicUsize::new(0),
+            sources_delay: Mutex::new(std::time::Duration::ZERO),
         }
     }
 
@@ -1581,6 +1589,11 @@ impl ScanBackend for DemoBackend {
     }
 
     fn sources(&self) -> anyhow::Result<Vec<SourceRow>> {
+        self.sources_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *Self::lock(&self.sources_delay);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         // A completed simulated run covered the sources of the last start.
         if self
             .scan

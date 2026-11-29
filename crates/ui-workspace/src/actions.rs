@@ -23,6 +23,8 @@ actions!(
         OpenCommandPalette,
         CloseOverlay,
         AddSource,
+        /// Re-check every source's root now (ADR-0136).
+        RefreshSources,
         Rescan,
         ResumeScan,
         ZoomIn,

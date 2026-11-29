@@ -124,6 +124,15 @@ impl SourcesView {
         }
     }
 
+    /// Re-check every source's root now (the Refresh button; ADR-0136).
+    pub fn refresh(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(m) = &self.monitor {
+            m.update(cx, |m, cx| {
+                m.recheck_sources(crate::views::scan::Recheck::Asked, cx);
+            });
+        }
+    }
+
     pub fn toggle(&mut self, id: SourceId, cx: &mut Context<'_, Self>) {
         let mut sel: HashSet<SourceId> = self.selected(cx).into_iter().collect();
         self.settle_hint(cx);
@@ -523,7 +532,18 @@ impl Render for SourcesView {
                 .map(|(i, k)| (i, s.texture(k)))
                 .collect::<Vec<_>>()
         });
-        let (active, pending, rows, dashboard, offers_resume, add_busy, adding, queued) = {
+        let (
+            active,
+            pending,
+            rows,
+            dashboard,
+            offers_resume,
+            add_busy,
+            adding,
+            queued,
+            rechecking,
+            note,
+        ) = {
             let m = monitor.read(cx);
             let rows = m.sources.clone();
             let names: HashMap<SourceId, String> = rows
@@ -545,6 +565,8 @@ impl Render for SourcesView {
                 m.add_busy(),
                 m.adding.clone(),
                 m.queued_now(),
+                m.is_rechecking(),
+                m.refresh_note.clone(),
             )
         };
         let selected: HashSet<SourceId> = self.selected(cx).into_iter().collect();
@@ -582,6 +604,20 @@ impl Render for SourcesView {
                 .flatten(),
             cx,
         )];
+        header_actions.push(kit::button(
+            "sources-refresh",
+            if rechecking {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            },
+            Some(IconName::RefreshCw),
+            Tone::Secondary,
+            (!rechecking)
+                .then(|| kit::on(cx.listener(|this, _, _, cx| this.refresh(cx))))
+                .flatten(),
+            cx,
+        ));
         if let Some((label, accessible, _)) = &new_action {
             header_actions.push(
                 div()
@@ -685,6 +721,15 @@ impl Render for SourcesView {
                     .child(
                         kit::card_title(sources_title(count, online), cx),
                     )
+                    .children(note.map(|n| {
+                        div()
+                            .id("sources-refresh-note")
+                            .test_support()
+                            .aria_label(SharedString::from(n.clone()))
+                            .text_size(Tokens::text_sm())
+                            .text_color(colors.text_muted)
+                            .child(n)
+                    }))
                     .child(list),
             )
             .into_any_element();

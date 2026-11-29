@@ -142,6 +142,18 @@ impl Shell {
         });
 
         let inspector_default = cx.new(|_| InspectorView::new());
+        let mut subscriptions = subscriptions;
+        // Coming back to the window re-checks offline sources (a drive plugged in meanwhile), at most every 10 s and
+        // never while all are online; no timer (ADR-0136).
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active()
+                && let Some(m) = crate::views::scan::ScanHub::monitor(cx)
+            {
+                m.update(cx, |m, cx| {
+                    m.recheck_sources(crate::views::scan::Recheck::Focus, cx);
+                });
+            }
+        }));
         let mut this = Self {
             focus: cx.focus_handle(),
             service,
@@ -1144,6 +1156,13 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, w, cx| this.close_overlay(w, cx)))
             .on_action(cx.listener(|this, _: &AddSource, w, cx| this.add_source(w, cx)))
+            .on_action(cx.listener(|_, _: &RefreshSources, _, cx| {
+                if let Some(m) = crate::views::scan::ScanHub::monitor(cx) {
+                    m.update(cx, |m, cx| {
+                        m.recheck_sources(crate::views::scan::Recheck::Asked, cx);
+                    });
+                }
+            }))
             .on_action(cx.listener(|this, _: &Rescan, w, cx| this.rescan(w, cx)))
             .on_action(cx.listener(|this, _: &ResumeScan, w, cx| this.resume(w, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Some(1.0), cx)))

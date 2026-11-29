@@ -1114,3 +1114,218 @@ fn scenario_scan_progress_onboarding_add_unavailable_while_pending(cx: &mut Test
         "a second click opens no picker"
     );
 }
+
+// ---- refresh-sources (ADR-0136) -----------------------------------------------------------------------------
+
+/// Sources 1 (online, scanned) and 2 "Family NAS" (offline, never scanned).
+fn nas_offline() -> FakeConfig {
+    let mut c = FakeConfig::two_sources(500.0);
+    c.sources = vec![
+        FakeSource::new(1, "Pictures", DeviceClass::SolidState, 2_000),
+        FakeSource::new(2, "Family NAS", DeviceClass::Network, 3_000),
+    ];
+    c.sources[1].online = false;
+    c
+}
+
+fn set_nas_online(r: &mut Rig, online: bool) {
+    r.backend.scan.reconfigure(|c| {
+        for s in &mut c.sources {
+            if s.id == SourceId(2) {
+                s.online = online;
+            }
+        }
+    });
+}
+
+fn source_calls(r: &Rig) -> usize {
+    r.backend
+        .sources_calls
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn rows_online(r: &mut Rig) -> Vec<bool> {
+    let m = r.monitor();
+    r.cx.update(|_, cx| {
+        m.read(cx)
+            .sources
+            .ready()
+            .map(|rows| rows.iter().map(|s| s.online).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// The window is blurred and activated again (the platform reports an activation change).
+fn refocus(r: &mut Rig) {
+    r.cx.deactivate_window();
+    r.cx.update(|w, _| w.activate_window());
+    r.cx.run_until_parked();
+}
+
+fn nas_rig(cx: &mut TestAppContext) -> Rig {
+    let r = rig(cx, nas_offline());
+    r.backend.never_scanned.lock().unwrap().push(SourceId(2));
+    r
+}
+
+#[gpui_kit::test]
+fn scenario_scan_progress_refresh_button_rechecks_the_sources(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    assert_eq!(rows_online(&mut r), vec![true, false]);
+    assert_eq!(
+        label("sources-refresh", &mut r.cx).as_deref(),
+        Some("Refresh")
+    );
+    *r.backend.sources_delay.lock().unwrap() = Duration::from_millis(300);
+    set_nas_online(&mut r, true);
+    // The click runs the check to its end (the test executor parks on background work), so the busy state is read
+    // right after the request, before anything is parked.
+    let m = r.monitor();
+    r.cx.update(|_, cx| {
+        m.update(cx, |m, cx| {
+            m.recheck_sources(ui_workspace::views::scan::Recheck::Asked, cx)
+        })
+    });
+    // Busy while the check waits; the list does not change before it answers.
+    assert_eq!(
+        label("sources-refresh", &mut r.cx).as_deref(),
+        Some("Refreshing… (unavailable)")
+    );
+    assert_eq!(rows_online(&mut r), vec![true, false]);
+    r.wait("the check to end", |r| {
+        label("sources-refresh", &mut r.cx).as_deref() == Some("Refresh")
+    });
+    assert_eq!(rows_online(&mut r), vec![true, true]);
+    assert_eq!(
+        ui_workspace::views::sources::sources_title(2, 2),
+        "2 sources · 2 online"
+    );
+}
+
+#[gpui_kit::test]
+fn scenario_scan_progress_refresh_names_the_source_that_came_back(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    assert!(!exists("sources-refresh-note", &mut r.cx));
+    set_nas_online(&mut r, true);
+    click("sources-refresh", &mut r.cx);
+    r.wait("the note", |r| exists("sources-refresh-note", &mut r.cx));
+    assert_eq!(
+        label("sources-refresh-note", &mut r.cx).as_deref(),
+        Some("“Family NAS” is back online.")
+    );
+    // The next check finds nothing new: the line goes.
+    click("sources-refresh", &mut r.cx);
+    r.wait("the note to go", |r| {
+        !exists("sources-refresh-note", &mut r.cx)
+    });
+}
+
+#[gpui_kit::test]
+fn scenario_scan_progress_refresh_while_checking_is_coalesced(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    *r.backend.sources_delay.lock().unwrap() = Duration::from_millis(300);
+    let before = source_calls(&r);
+    let m = r.monitor();
+    let ask = |r: &mut Rig, why| {
+        r.cx.update(|_, cx| m.update(cx, |m, cx| m.recheck_sources(why, cx)))
+    };
+    assert!(ask(&mut r, ui_workspace::views::scan::Recheck::Asked));
+    assert!(
+        !ask(&mut r, ui_workspace::views::scan::Recheck::Asked),
+        "dropped"
+    );
+    assert!(
+        !ask(&mut r, ui_workspace::views::scan::Recheck::Focus),
+        "dropped"
+    );
+    r.wait("the check to end", |r| {
+        !r.cx.update(|_, cx| m.read(cx).is_rechecking())
+    });
+    assert_eq!(source_calls(&r) - before, 1, "one check ran");
+}
+
+#[gpui_kit::test]
+fn scenario_scan_progress_source_back_online_is_not_scanned_by_itself(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    assert!(
+        label("scan-new", &mut r.cx).is_none(),
+        "offline: nothing to offer"
+    );
+    set_nas_online(&mut r, true);
+    click("sources-refresh", &mut r.cx);
+    r.wait("the NAS online", |r| rows_online(r) == vec![true, true]);
+    r.tick(1_000);
+    assert!(r.started().is_empty(), "no run started");
+    assert_eq!(
+        label("scan-new", &mut r.cx).as_deref(),
+        Some("Scan “Family NAS”")
+    );
+}
+
+#[gpui_kit::test]
+fn scenario_app_shell_focus_rechecks_offline_sources(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    let before = source_calls(&r);
+    set_nas_online(&mut r, true);
+    refocus(&mut r);
+    r.wait("the re-check", |r| rows_online(r) == vec![true, true]);
+    assert_eq!(source_calls(&r) - before, 1);
+}
+
+#[gpui_kit::test]
+fn scenario_app_shell_focus_skips_when_every_source_is_online(cx: &mut TestAppContext) {
+    let mut r = rig(cx, FakeConfig::two_sources(500.0));
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    assert_eq!(rows_online(&mut r), vec![true, true]);
+    let before = source_calls(&r);
+    refocus(&mut r);
+    r.tick(200);
+    assert_eq!(source_calls(&r), before, "no check was made");
+}
+
+#[gpui_kit::test]
+fn scenario_app_shell_focus_recheck_is_debounced(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    let before = source_calls(&r);
+    refocus(&mut r);
+    r.wait("the first check", |r| source_calls(r) == before + 1);
+    r.tick(200);
+    refocus(&mut r);
+    r.tick(200);
+    assert_eq!(source_calls(&r), before + 1, "within 10 s: no second check");
+    r.cx.executor().advance_clock(Duration::from_secs(11));
+    refocus(&mut r);
+    r.wait("the second check", |r| source_calls(r) == before + 2);
+    // Blurring the window checks nothing.
+    r.cx.executor().advance_clock(Duration::from_secs(11));
+    r.cx.deactivate_window();
+    r.tick(200);
+    assert_eq!(source_calls(&r), before + 2);
+}
+
+#[gpui_kit::test]
+fn scenario_app_shell_refresh_sources_command_in_the_palette(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    let before = source_calls(&r);
+    set_nas_online(&mut r, true);
+    r.cx.simulate_keystrokes("ctrl-k");
+    r.cx.simulate_input("refresh sources");
+    r.cx.run_until_parked();
+    let shell = r.shell.clone();
+    let rows =
+        r.cx.update(|_, cx| shell.read(cx).palette().unwrap().read(cx).rows().to_vec());
+    assert_eq!(
+        rows.first().map(|x| x.title.to_string()),
+        Some("Refresh sources".to_string())
+    );
+    r.cx.simulate_keystrokes("enter");
+    r.wait("the re-check", |r| rows_online(r) == vec![true, true]);
+    assert_eq!(source_calls(&r) - before, 1);
+}

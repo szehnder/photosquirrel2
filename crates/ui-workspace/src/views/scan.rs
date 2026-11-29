@@ -138,7 +138,25 @@ pub struct ScanMonitor {
     pub selection_hint: Option<(u64, Vec<SourceId>)>,
     /// The queue's start in flight: the sources are listed again first, so only present, online ones start.
     queue_check: Option<Task<()>>,
+    /// A re-check of the sources' roots is running (ADR-0136): one at a time, a request meanwhile is dropped.
+    rechecking: bool,
+    /// When the last re-check started (the focus rule waits [`FOCUS_RECHECK_GAP`] after it).
+    last_recheck: Option<std::time::Instant>,
+    /// Said under the Sources title after a re-check: which sources came back online.
+    pub refresh_note: Option<String>,
 }
+
+/// What asked for a re-check of the sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recheck {
+    /// The Refresh button or command: always runs unless one is running.
+    Asked,
+    /// The window was activated: runs only while a source is offline and not within [`FOCUS_RECHECK_GAP`] of the last.
+    Focus,
+}
+
+/// The least time between two focus-triggered re-checks (ADR-0136).
+pub const FOCUS_RECHECK_GAP: Duration = Duration::from_secs(10);
 
 impl ScanMonitor {
     pub fn new(
@@ -172,6 +190,9 @@ impl ScanMonitor {
             queued: Vec::new(),
             selection_hint: None,
             queue_check: None,
+            rechecking: false,
+            last_recheck: None,
+            refresh_note: None,
         };
         this.refresh_sources(cx);
         this.refresh_last_run(cx);
@@ -677,6 +698,74 @@ impl ScanMonitor {
             });
         })
         .detach();
+    }
+
+    /// A re-check is running (the Refresh button shows it).
+    pub fn is_rechecking(&self) -> bool {
+        self.rechecking
+    }
+
+    /// Re-check every source's root in the background (ADR-0136) and update the list, the Library's marks and the
+    /// note naming sources that came back. `false` when nothing was started: one is already running, or a focus
+    /// request found every source online or came within [`FOCUS_RECHECK_GAP`] of the last. Never scans.
+    pub fn recheck_sources(&mut self, why: Recheck, cx: &mut Context<'_, Self>) -> bool {
+        if self.rechecking {
+            return false;
+        }
+        let now = cx.background_executor().now();
+        if why == Recheck::Focus {
+            let any_offline = self
+                .sources
+                .ready()
+                .is_some_and(|rows| rows.iter().any(|r| !r.online));
+            let too_soon = self
+                .last_recheck
+                .is_some_and(|t| now.saturating_duration_since(t) < FOCUS_RECHECK_GAP);
+            if !any_offline || too_soon {
+                return false;
+            }
+        }
+        self.rechecking = true;
+        self.last_recheck = Some(now);
+        let before: HashMap<SourceId, bool> = self
+            .sources
+            .ready()
+            .map(|rows| rows.iter().map(|r| (r.id, r.online)).collect())
+            .unwrap_or_default();
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let rows = cx.background_spawn(async move { backend.sources() }).await;
+            let _ = this.update(cx, |m, cx| {
+                m.rechecking = false;
+                match rows {
+                    Ok(rows) => {
+                        let back: Vec<String> = rows
+                            .iter()
+                            .filter(|r| r.online && before.get(&r.id) == Some(&false))
+                            .map(|r| format!("“{}”", r.name))
+                            .collect();
+                        let changed = rows.iter().any(|r| before.get(&r.id) != Some(&r.online));
+                        m.refresh_note = (!back.is_empty()).then(|| {
+                            format!(
+                                "{} {} back online.",
+                                back.join(", "),
+                                if back.len() == 1 { "is" } else { "are" }
+                            )
+                        });
+                        m.set_sources(rows);
+                        if changed {
+                            // Tiles and the inspector read the Library's online marks again.
+                            crate::views::library::refresh_after_decision(cx);
+                        }
+                    }
+                    Err(e) => log::warn!("re-checking the sources failed: {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     fn refresh_last_run(&mut self, cx: &mut Context<'_, Self>) {
