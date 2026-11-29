@@ -34,9 +34,11 @@ check (`metadata` is a folder, then the volume UUID) on a short-lived thread per
 `ScanOptions::online_check_timeout` (default 5 s) on a channel. The roots of one refresh run in parallel, so a
 refresh takes at most the limit, however many roots hang. A timeout means offline, which is also what a drive that
 cannot answer is for the user.
-- A set of roots whose check thread has not returned is kept in the scanner. A root in the set is reported offline
-  at once and no second thread is started, so repeated refreshes of a hung mount leave one stuck thread, not many.
-  When the thread finally returns, the root leaves the set and the next refresh sees its real state.
+- The scanner keeps the checks in flight, by root, each with its answer and a wake-up. A caller finding a check
+  of its root already running (a stuck mount, or another refresh a moment older) joins it and waits against its own
+  deadline; no second thread is started, so repeated refreshes of a hung mount leave one stuck thread, not many, and
+  overlapping refreshes never read each other's check as an unreachable root. When the thread returns, the root
+  leaves the map and the next refresh sees its real state.
 - `online` is also used when a scan starts; it gets the same bound (a start on a hung mount no longer stalls).
 - Alternative: poll in the UI with a timer. Rejected: ADR-0029 and the battery; the user's moments of interest (plug
   in, come back to the window) are the triggers we can see.

@@ -18,7 +18,7 @@ nothing asks when the user comes back to the window. Only a restart fixed it.
   offline); a root whose check is still hung is not checked again; a request while a refresh runs is dropped.
 - The volume rule is unchanged: an empty mount point left behind by an unplugged drive is not the drive.
 - Nothing starts a scan by itself. A source that came back is offered a scan only by the existing rules.
-- CLI: `sources` already re-checks on every call; a scenario now proves it.
+- CLI: `sources` re-checks on every call; a scenario proves it. Fix found on the way: it failed with "the catalog is open read-only" whenever a status had to change, because the CLI opens the catalog as an observer; it now reports the fresh status without storing it.
 - ADR-0136 records the rule (request and focus, never a timer; bounded).
 
 ## Impact

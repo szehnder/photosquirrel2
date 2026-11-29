@@ -202,6 +202,13 @@ drive at another mount point later.
 - **Scan new sources right away** (Settings, Scanning; on by default): turn it off to add folders now and start
   their scans later from Sources, where they read "Not scanned yet". `photosquirrel-cli doctor` shows the setting;
   `photosquirrel-cli sources add` never scans by itself.
+- **A drive that was away comes back online.** A source on a network share or a USB drive that was not connected
+  when you started shows as offline (its photos stay browsable). Plug it in and press **Refresh** in the Sources
+  header (or run "Refresh sources" in the command palette); the list, the online count and the Library's marks
+  update in the background and say which folders are back online. PhotoSquirrel also checks again by itself when
+  you switch back to its window while a folder is offline, at most every 10 seconds, and never on a timer. A share
+  that does not answer within 5 seconds counts as offline. Nothing is scanned by this; scan the folder when you
+  like. `photosquirrel-cli sources` re-checks on every call.
 
 ## Command line
 

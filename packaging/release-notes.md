@@ -42,6 +42,13 @@ Without a decoder, HEIC photos are still found, catalogued, de-duplicated as exa
 install, restart PhotoSquirrel and rescan: only those photos are read again, and they get previews and are matched
 to their resized or re-exported JPEG copies.
 
+### What's new in 0.6.1
+
+- **A reconnected drive shows up online again.** If a network drive or USB-C drive was away when you started
+  PhotoSquirrel, its source stayed offline even after you plugged it back in. Now **Refresh** in the Sources
+  header (and "Refresh sources" in the command palette) checks again, and PhotoSquirrel checks by itself when you
+  come back to its window while a source is offline. Nothing is scanned or changed by it.
+
 ### What's new in 0.6.0
 
 - **Stacks of similar shots.** Bursts and near-identical frames taken seconds apart are stacked in **Duplicates >

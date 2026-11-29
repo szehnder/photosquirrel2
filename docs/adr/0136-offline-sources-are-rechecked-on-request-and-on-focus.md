@@ -17,7 +17,7 @@ pile up threads. The app must stay idle when nothing happens (ADR-0029).
   once every 10 seconds. It never runs on a timer, and not when every source is online.
 - It always runs on a background thread; one is in flight at a time and a request meanwhile is dropped.
 - Each root is checked on its own short-lived thread and waited for at most 5 seconds (`ScanOptions::online_check_timeout`).
-  No answer means offline. A root whose thread is still stuck is reported offline without starting another.
+  No answer means offline. A root whose check is still running (stuck, or another refresh's) is joined, never checked again.
 - The rule for "online" is unchanged: the root is a folder and its volume UUID is the recorded one.
 - A source that came back is never scanned by itself.
 

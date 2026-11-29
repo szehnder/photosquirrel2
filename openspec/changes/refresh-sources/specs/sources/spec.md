@@ -16,7 +16,7 @@ Refreshing the sources SHALL re-check every source's root and SHALL mark a sourc
 - **THEN** the run starts, the source is online and its files are scanned
 
 ### Requirement: Checking a root is bounded
-Checking a source's root SHALL wait at most the configured limit (5 seconds by default) and SHALL count an unanswered check as offline. Roots SHALL be checked in parallel. A root whose earlier check has not returned SHALL be reported offline without another check being started.
+Checking a source's root SHALL wait at most the configured limit (5 seconds by default) and SHALL count an unanswered check as offline. Roots SHALL be checked in parallel. A check already running for a root SHALL be joined, not repeated, and not read as the root being offline.
 
 #### Scenario: Hung root is offline within the limit
 - **WHEN** the check of one source's root stalls longer than the limit
@@ -24,4 +24,8 @@ Checking a source's root SHALL wait at most the configured limit (5 seconds by d
 
 #### Scenario: Hung root is not checked twice
 - **WHEN** a refresh is repeated while the first check of a root is still stalled
-- **THEN** the root is offline at once and no second check of it is started
+- **THEN** the root is offline at the limit and no second check of it is started
+
+#### Scenario: Overlapping refreshes share one check
+- **WHEN** two refreshes run at the same time and the root answers within the limit
+- **THEN** both report the source online and the root was checked once

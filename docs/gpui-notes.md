@@ -530,3 +530,13 @@ loads the details within the grace). Headless tests call `window.render_frame` t
   last, or build the children first and return `AnyElement`.
 - The first-frame hook (`window.on_next_frame`) is where a trial start of a new version is recorded; the catalog
   (`Library::defer_open`) opens on a plain thread after it, so a version that cannot draw never migrates the catalog.
+- Window activation: `cx.observe_window_activation(window, |this, window, cx| ..)` (on the shell's `Context`) runs on
+  every activation change, active or not, so test `window.is_window_active()` inside it; it is not called when the
+  subscription is made. The shell uses it for the focus re-check of offline sources (ADR-0136). Headless: the test
+  platform fires it when the active window changes, so `cx.deactivate_window()` then `window.activate_window()`
+  gives one inactive and one active event; activating the already active window fires nothing. Debounce with
+  `cx.background_executor().now()` so `advance_clock` moves it in tests.
+- `cargo xtask screenshot` cannot show a re-check finishing (see "Screenshots on the dev machine"):
+  `RUST_LOG=ui_workspace=info` logs `re-checking the sources (Asked)` or `(Focus)` when one starts. A KWin
+  script that activates the app window sends no `wl_keyboard.enter`, so GPUI reports no activation change there;
+  test the focus rule headlessly.
