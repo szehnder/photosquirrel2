@@ -220,7 +220,7 @@ install folders. Every install, rollback and kill test runs on fake layouts in a
   and `scenario_settings_search_filters_settings` (unchanged).
   Done: the `updates.mode` setting row and the `settings-updates` group. Passing:
   `scenario_settings_updates_group_shows_the_update_state`.
-- [ ] 7.4 Quiet start: extend `crates/ui-workspace/tests/network.rs` with the undecided, off and automatic cases,
+- [x] 7.4 Quiet start: extend `crates/ui-workspace/tests/network.rs` with the undecided, off and automatic cases,
   using the recording transport and the socket check, and extend the HTTP-client manifest check to `photosquirrel` and
   `ui-*`. Verify: `scenario_app_shell_no_network_at_startup`,
   `scenario_app_shell_no_network_while_updates_are_undecided_or_off` and
@@ -229,14 +229,16 @@ install folders. Every install, rollback and kill test runs on fake layouts in a
   Progress: the three scenarios pass (48 h undecided, then 48 h off: no request through the recording transport and
   no socket; automatic: nothing in the first 60 s, then only the manifest address), and the HTTP-client check
   covers `photosquirrel`, `ui-gallery` and `ui-theme`. Still open: the bench on the reference desktop (task 10.2).
+  Closed 2026-11-29 (tidy-up): the three scenarios pass in CI (`crates/ui-workspace/tests/network.rs`); the bench half is task 10.2.
 - [ ] 7.5 (Deferred by the owner, 2026-11-10: on another build, later.) Screenshots of the consent card, the ready banner and the Settings group in dark and light themes (`cargo
   xtask screenshot`). Verify: a screenshot review shows no overflow, and every text names versions.
-- [ ] 7.6 The notice is one plain line and "What's new" shows the notes in the app (owner, after testing rc.3: the
+  Carried over 2026-11-29 (tidy-up; not done, left unticked on purpose): the owner deferred these screenshots on 2026-11-10 and they were never taken.
+- [x] 7.6 The notice is one plain line and "What's new" shows the notes in the app (owner, after testing rc.3: the
   banner showed raw `**` Markdown cut off with "…"). `ps_update::manifest::notes_blocks` replaces `notes_summary`;
   `views/whats_new.rs` is a shell overlay like "Why no preview?". Verify:
   `scenario_app_updates_notes_shown_in_the_app_not_in_the_notice`, the `notes_blocks` unit tests on the real 0.4.0
   notes, and the updates UI tests.
-
+  Closed 2026-11-29 (tidy-up): `scenario_app_updates_notes_shown_in_the_app_not_in_the_notice` is in `crates/ui-workspace/tests/updates.rs` and passes in CI; shipped in 0.4.0-rc.4 (PR #6).
 ## 8. CLI
 
 - [x] 8.1 `update status|check|install|rollback` with `--json` and the hidden `update finish`, plus the new `doctor`
@@ -329,19 +331,24 @@ install folders. Every install, rollback and kill test runs on fake layouts in a
   (`minisign -V` with `packaging/update-key.pub`: "photosquirrel-update 0.4.0-rc.1"). It is the latest release.
   Its round trip found no earlier release with an updater (0.3.1 has none), as expected. Still open: install it,
   cut `rc.2`, and see `rc.1` update itself (in CI through `rc.2`'s round trip, and on the owner's machines).
+  Carried over 2026-11-29 (tidy-up; not done, left unticked on purpose): rc.1-rc.4 were published and the CI round trip updated each candidate through the next, but no per-OS "Measurements and findings" were written into design.md, and the by-hand installs on Linux, macOS and Windows are not recorded. Owner: record what you tested, or accept the CI round trips.
 - [ ] 10.2 Owner: on the reference desktop, `cargo xtask bench --check`. Verify: every budget passes, and
   `cold-start`, `idle-rss` and `first-gallery-frame` are within 5% of their baselines.
-
+  Carried over 2026-11-29 (tidy-up; not done, left unticked on purpose): the owner ran `cargo xtask bench --check` for 0.3.1 and re-baselined on 2026-11-01, not for the updater; later releases' performance jobs were green.
 ## 11. Verification
 
-- [ ] 11.1 Local checks: `cargo fmt --all --check`; clippy -D warnings (all targets) of ps-update, ps-service,
+- [x] 11.1 Local checks: `cargo fmt --all --check`; clippy -D warnings (all targets) of ps-update, ps-service,
   ps-model, photosquirrel-cli, ui-workspace, photosquirrel and xtask; `cargo xtask layering`; `cargo xtask tokens`;
   the tests of every touched crate; `openspec validate auto-updates --strict`; `openspec validate --all --strict`;
   and `cargo xtask spec-coverage` with every scenario of this change mapped.
+  Closed 2026-11-29 (tidy-up): CI run 46090336140 on main (e7961f1) is green, and its Linux job runs `cargo xtask ci` (fmt, clippy, layering, tokens, tests, `openspec validate`, spec coverage).
 - [ ] 11.2 Corpus gate unchanged (release CLI, medium preset seed 42, drive-a/b/c: precision, recall and keeper
   1.0000, 0 violations, the baseline group counts); `rescan-nochange-100k` within budget.
-- [ ] 11.3 Push; GitHub CI green on every job and all three OSes, including the fake-layout install tests.
-- [ ] 11.4 `cargo xtask ci` passes.
+  Carried over 2026-11-29 (tidy-up; not done, left unticked on purpose): later changes (best-of-stacks, 8.1) re-ran the corpus gate on code that includes this change; this change's own run was not recorded.
+- [x] 11.3 Push; GitHub CI green on every job and all three OSes, including the fake-layout install tests.
+  Closed 2026-11-29 (tidy-up): CI run 46090336140 on main (e7961f1) is green, and its Linux job runs `cargo xtask ci`; the fake-layout install tests and the release round trips ran on all three OSes for rc.2-rc.4.
+- [x] 11.4 `cargo xtask ci` passes.
+  Closed 2026-11-29 (tidy-up): CI run 46090336140 on main (e7961f1) is green, and its Linux job runs `cargo xtask ci`.
 - [x] 11.5 Gate review by a fresh agent that did not write the code. It covers in particular: no request before
   consent; signature, version and hash rules; no half-installed state after any kill; that the updater writes nothing
   outside the installation and its update folder; and the screenshot review.
