@@ -725,6 +725,7 @@ impl ScanMonitor {
                 return false;
             }
         }
+        log::info!("re-checking the sources ({why:?})");
         self.rechecking = true;
         self.last_recheck = Some(now);
         let before: HashMap<SourceId, bool> = self

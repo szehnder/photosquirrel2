@@ -130,7 +130,7 @@ pub struct Scanner {
     shot_fill: Mutex<Option<std::thread::JoinHandle<()>>>,
     shot_fill_stop: Arc<std::sync::atomic::AtomicBool>,
     /// Roots whose online check has not returned (ADR-0136).
-    checking: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
+    checking: Arc<Mutex<HashMap<PathBuf, Arc<CheckSlot>>>>,
 }
 
 impl std::fmt::Debug for Scanner {
@@ -146,6 +146,13 @@ impl std::fmt::Debug for Scanner {
 /// without a poster-frame tool) get the placeholder reason and generation their stored thumbnail records, or "no
 /// poster-frame tool" when it records none (0.2.0), so their tiles say why and the No preview filter and counts
 /// list them. Videos with a poster frame are left as they are; only the placeholders' records are read in full.
+/// One root check in flight: its answer once the thread has it, and the wake-up of everyone waiting for it.
+#[derive(Default)]
+struct CheckSlot {
+    up: Mutex<Option<bool>>,
+    done: parking_lot::Condvar,
+}
+
 /// The online check itself: the root is a folder and, when a volume UUID was recorded and one is found now, they match.
 /// An empty mount point left behind by an unplugged drive is not the drive.
 fn root_is_online(
@@ -484,45 +491,48 @@ impl Scanner {
     fn online_all(&self, records: &[SourceRecord]) -> Vec<bool> {
         let opts = self.options();
         let deadline = Instant::now() + opts.online_check_timeout;
-        let mut pending = Vec::with_capacity(records.len());
+        let mut slots = Vec::with_capacity(records.len());
         for r in records {
             let root = path_from_bytes(&r.root);
-            if !self.checking.lock().insert(root.clone()) {
-                pending.push(None);
+            let mut checking = self.checking.lock();
+            // A check of this root already running (a stuck mount, or another caller's) is joined, not repeated.
+            if let Some(slot) = checking.get(&root) {
+                slots.push(Some(slot.clone()));
                 continue;
             }
-            let (tx, rx) = std::sync::mpsc::channel();
-            let checking = self.checking.clone();
+            let slot = Arc::new(CheckSlot::default());
             let (fs, want, probe) = (
                 opts.fs.clone(),
                 r.volume_uuid.clone(),
                 opts.volume_uuid.clone(),
             );
+            let (map, mine, key) = (self.checking.clone(), slot.clone(), root.clone());
             let spawned = std::thread::Builder::new()
                 .name("source-online-check".into())
-                .spawn({
-                    let root = root.clone();
-                    move || {
-                        let up = root_is_online(&fs, &root, want.as_deref(), probe.as_deref());
-                        checking.lock().remove(&root);
-                        let _ = tx.send(up);
-                    }
+                .spawn(move || {
+                    let up = root_is_online(&fs, &key, want.as_deref(), probe.as_deref());
+                    map.lock().remove(&key);
+                    *mine.up.lock() = Some(up);
+                    mine.done.notify_all();
                 });
             if spawned.is_err() {
-                self.checking.lock().remove(&root);
-                pending.push(None);
+                slots.push(None);
                 continue;
             }
-            pending.push(Some(rx));
+            checking.insert(root, slot.clone());
+            slots.push(Some(slot));
         }
-        pending
+        slots
             .into_iter()
-            .map(|rx| {
-                rx.and_then(|rx| {
-                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .ok()
-                })
-                .unwrap_or(false)
+            .map(|slot| {
+                let Some(slot) = slot else { return false };
+                let mut up = slot.up.lock();
+                while up.is_none() {
+                    if slot.done.wait_until(&mut up, deadline).timed_out() {
+                        break;
+                    }
+                }
+                up.unwrap_or(false)
             })
             .collect()
     }

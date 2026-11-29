@@ -711,14 +711,35 @@ fn scenario_sources_hung_root_is_not_checked_twice() {
     e.instr.reset();
     assert_eq!(status_of(&e, id), SourceStatus::Offline);
     assert_eq!(e.instr.stat_count(), 1);
-    // Asked again while the first check is stuck: offline at once, no second stat.
+    // Asked again while the first check is stuck: it joins that check (no second stat) and gives up at the limit.
     let again = std::time::Instant::now();
     assert_eq!(status_of(&e, id), SourceStatus::Offline);
-    assert!(again.elapsed() < std::time::Duration::from_millis(80));
+    assert!(again.elapsed() < std::time::Duration::from_millis(1000));
     assert_eq!(e.instr.stat_count(), 1, "no second check was started");
     // The stuck check has returned, so the next refresh asks again (one new stat).
     std::thread::sleep(std::time::Duration::from_millis(1600));
     e.instr.reset();
     assert_eq!(status_of(&e, id), SourceStatus::Offline);
     assert_eq!(e.instr.stat_count(), 1);
+}
+
+#[test]
+fn scenario_sources_overlapping_refreshes_share_one_check() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let e = env();
+    let id = e.add(&root);
+    e.instr
+        .stall_stat(&e.root(id), std::time::Duration::from_millis(400));
+    e.instr.reset();
+    // Two refreshes at once (the Sources view opening while a re-check runs): neither may read the other's
+    // check in flight as an unreachable root.
+    let (a, b) = std::thread::scope(|s| {
+        let first = s.spawn(|| status_of(&e, id));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let second = status_of(&e, id);
+        (first.join().expect("join"), second)
+    });
+    assert_eq!((a, b), (SourceStatus::Online, SourceStatus::Online));
+    assert_eq!(e.instr.stat_count(), 1, "one check served both");
 }

@@ -146,6 +146,10 @@ impl Shell {
         // Coming back to the window re-checks offline sources (a drive plugged in meanwhile), at most every 10 s and
         // never while all are online; no timer (ADR-0136).
         subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+            log::debug!(
+                "window activation changed: active = {}",
+                window.is_window_active()
+            );
             if window.is_window_active()
                 && let Some(m) = crate::views::scan::ScanHub::monitor(cx)
             {
