@@ -24,7 +24,7 @@
 
 ## 5. Verification
 
-- [ ] 5.1 `cargo xtask ci` passes and every new scenario maps to a passing test (`cargo xtask spec-coverage`); the corpus gate is unchanged. Corpus gate, release CLI, medium preset seed 42, drive-a/b/c: 10,173 files in 29.2 s, 0 errors; `eval-corpus` precision, recall and keeper accuracy 1.0000, 0 must-not-merge violations, 19,741/19,741 pairs, 1,903 keeper groups, gate PASS.
+- [x] 5.1 `cargo xtask ci` passes and every new scenario maps to a passing test (`cargo xtask spec-coverage`); the corpus gate is unchanged. Corpus gate, release CLI, medium preset seed 42, drive-a/b/c: 10,173 files in 29.2 s, 0 errors; `eval-corpus` precision, recall and keeper accuracy 1.0000, 0 must-not-merge violations, 19,741/19,741 pairs, 1,903 keeper groups, gate PASS. Re-run after the gate-review fixes (head 30fb561): Linux full CI green, corpus gate again 1.0000, 0 violations, 19,741/19,741 pairs, 1,903 groups.
 - [x] 5.2 `openspec validate refresh-sources --strict` passes.
 - [ ] 5.3 Gate review by a fresh agent that did not write the code.
 - [x] 5.4 Gate-review fixes: panic-safe check guard, 30 s scan-start limit, no timeout downgrade during a scan, volume-keyed joins, robust `rechecking` clear. Verify: `scenario_sources_panicking_check_reads_offline_then_recovers`, `scenario_sources_slow_root_is_waited_for_longer_when_a_scan_starts`, `scenario_sources_timeout_during_a_scan_keeps_the_stored_status`.
