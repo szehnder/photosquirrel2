@@ -28,6 +28,14 @@ came back, changing the volume identity rule.
 - An `Asked` recheck always runs (it ignores the 10 s rule) unless one is in flight.
 - No timer, so an idle app does nothing (app-shell "Quiet start", ADR-0029). A check costs one stat per root.
 
+### D2a. Start limit, scans in progress, panics
+- Starting a scan uses `ScanOptions::scan_start_check_timeout` (30 s; the start is off the UI thread); Refresh and
+  the focus re-check keep 5 s.
+- `online_all` answers `Some(up)` or `None` (no answer in time). A refresh during a running scan keeps the stored
+  status on `None`; only `Some(false)` downgrades. Without a scan, `None` is offline.
+- A guard owns each check's slot: on an answer or a panic it removes the map entry, sets offline when nothing was
+  answered, and wakes the waiters. Checks are keyed by (root, recorded volume UUID).
+
 ### D2. Engine: each root on its own thread with a limit; a hung root is not asked twice
 A stat of an unreachable network mount can block for minutes and cannot be cancelled. `Scanner::online` runs the
 check (`metadata` is a folder, then the volume UUID) on a short-lived thread per root and waits at most

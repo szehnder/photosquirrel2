@@ -31,5 +31,13 @@ pile up threads. The app must stay idle when nothing happens (ADR-0029).
 A reconnected drive is usable at the next focus or Refresh. One parked thread per hung root at most. Starting a scan
 on a hung mount no longer stalls the start.
 
+- Starting a scan waits up to 30 s (`ScanOptions::scan_start_check_timeout`, off the UI thread) for each root, so a
+  sleeping HDD or a slow NAS is not recorded offline and skipped; Refresh and the focus re-check keep 5 s.
+- While a scan is running a timeout alone never downgrades an online source (the scan itself keeps the disk busy);
+  only a definite answer (not a folder, another volume, a panicked check) does. The stored status stands.
+- A check thread that panics still ends its check: the root reads offline for it and the next check asks again.
+- Checks in flight are keyed by root and recorded volume UUID, so a caller never takes an answer to a question
+  about another drive.
+
 ## Revisit when
 A cheap, portable mount-change notification exists, or the 5 second limit is too short for a real NAS wake-up.

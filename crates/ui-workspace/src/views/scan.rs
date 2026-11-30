@@ -736,7 +736,13 @@ impl ScanMonitor {
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let rows = cx.background_spawn(async move { backend.sources() }).await;
+            // A panic in the check must not leave the button on "Refreshing…": it becomes an error here.
+            let rows = cx
+                .background_spawn(async move {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.sources()))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("the re-check panicked")))
+                })
+                .await;
             let _ = this.update(cx, |m, cx| {
                 m.rechecking = false;
                 match rows {

@@ -40,8 +40,8 @@ pub use control::{Cancelled, Control, ControlState};
 pub use error::{Result, ScanError};
 pub use fs::{Instrumentation, SourceFs};
 pub use options::{
-    DeviceClassFn, ONLINE_CHECK_TIMEOUT, PosterToolFn, ScanOptions, VolumeUuidFn,
-    default_cpu_threads,
+    DeviceClassFn, ONLINE_CHECK_TIMEOUT, PosterToolFn, SCAN_START_CHECK_TIMEOUT, ScanOptions,
+    VolumeUuidFn, default_cpu_threads,
 };
 pub use pipeline::{CHUNK, undecoded_from};
 pub use post::{GroupEngine, RegroupReport};

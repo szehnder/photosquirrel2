@@ -707,7 +707,7 @@ fn scenario_sources_hung_root_is_not_checked_twice() {
     });
     let id = e.add(&hung);
     e.instr
-        .stall_stat(&e.root(id), std::time::Duration::from_millis(1500));
+        .stall_stat(&e.root(id), std::time::Duration::from_millis(600));
     e.instr.reset();
     assert_eq!(status_of(&e, id), SourceStatus::Offline);
     assert_eq!(e.instr.stat_count(), 1);
@@ -716,11 +716,16 @@ fn scenario_sources_hung_root_is_not_checked_twice() {
     assert_eq!(status_of(&e, id), SourceStatus::Offline);
     assert!(again.elapsed() < std::time::Duration::from_millis(1000));
     assert_eq!(e.instr.stat_count(), 1, "no second check was started");
-    // The stuck check has returned, so the next refresh asks again (one new stat).
-    std::thread::sleep(std::time::Duration::from_millis(1600));
-    e.instr.reset();
-    assert_eq!(status_of(&e, id), SourceStatus::Offline);
-    assert_eq!(e.instr.stat_count(), 1);
+    // Once the stuck check has returned (polled, with a generous deadline), the next refresh asks again.
+    wait_until(
+        std::time::Duration::from_secs(30),
+        "the stalled check to return",
+        || {
+            e.instr.reset();
+            let _ = status_of(&e, id);
+            e.instr.stat_count() == 1
+        },
+    );
 }
 
 #[test]
@@ -742,4 +747,84 @@ fn scenario_sources_overlapping_refreshes_share_one_check() {
     });
     assert_eq!((a, b), (SourceStatus::Online, SourceStatus::Online));
     assert_eq!(e.instr.stat_count(), 1, "one check served both");
+}
+
+#[test]
+fn scenario_sources_panicking_check_reads_offline_then_recovers() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = broken.clone();
+    let e = env_with(ps_scan::ScanOptions {
+        volume_uuid: Some(std::sync::Arc::new(move |_: &Path| {
+            assert!(
+                !flag.load(std::sync::atomic::Ordering::SeqCst),
+                "the probe panics"
+            );
+            None
+        })),
+        ..ps_scan::ScanOptions::default()
+    });
+    let id = e.add(&root);
+    // The check thread panics: this check reads offline, and promptly (no waiting out the limit).
+    let started = std::time::Instant::now();
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    // Fixed probe: the root is not stuck in the check map, it reads online.
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(status_of(&e, id), SourceStatus::Online);
+}
+
+#[test]
+fn scenario_sources_slow_root_is_waited_for_longer_when_a_scan_starts() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "nas");
+    let e = env_with(ps_scan::ScanOptions {
+        online_check_timeout: std::time::Duration::from_millis(50),
+        scan_start_check_timeout: std::time::Duration::from_secs(20),
+        ..ps_scan::ScanOptions::default()
+    });
+    let id = e.add(&root);
+    e.instr
+        .stall_stat(&e.root(id), std::time::Duration::from_millis(400));
+    // The short limit gives up on it...
+    assert_eq!(status_of(&e, id), SourceStatus::Offline);
+    // ...the scan start waits for the answer, so the source is scanned, not skipped.
+    completed(&e.scan(&[id]));
+    assert_eq!(
+        e.s().sources().expect("sources")[0].status,
+        SourceStatus::Online
+    );
+    assert!(!e.files(id).is_empty(), "its files were scanned");
+}
+
+#[test]
+fn scenario_sources_timeout_during_a_scan_keeps_the_stored_status() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let busy = small_drive(tmp.path(), "busy");
+    let slow = small_drive(tmp.path(), "slow");
+    let e = env_with(ps_scan::ScanOptions {
+        online_check_timeout: std::time::Duration::from_millis(100),
+        read_delay: Some(std::time::Duration::from_millis(500)),
+        ..ps_scan::ScanOptions::default()
+    });
+    let busy_id = e.add(&busy);
+    let slow_id = e.add(&slow);
+    e.s().start_scan(&[busy_id]).expect("start");
+    e.s().pause().expect("pause");
+    e.instr
+        .stall_stat(&e.root(slow_id), std::time::Duration::from_millis(800));
+    // A scan is active: the slow answer is not taken as the drive being gone.
+    assert_eq!(status_of(&e, slow_id), SourceStatus::Online);
+    // A definite answer still downgrades during the scan.
+    let away = tmp.path().join("away");
+    ps_fixtures::scratch::rename(&busy, &away).expect("unplug");
+    assert_eq!(status_of(&e, busy_id), SourceStatus::Offline);
+    ps_fixtures::scratch::rename(&away, &busy).expect("replug");
+    e.s().cancel().expect("cancel");
+    assert!(e.s().wait_stopped(std::time::Duration::from_secs(30)));
+    // With no scan running the same timeout counts as offline.
+    e.instr
+        .stall_stat(&e.root(slow_id), std::time::Duration::from_millis(800));
+    assert_eq!(status_of(&e, slow_id), SourceStatus::Offline);
 }

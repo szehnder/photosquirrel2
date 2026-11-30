@@ -29,3 +29,15 @@ Checking a source's root SHALL wait at most the configured limit (5 seconds by d
 #### Scenario: Overlapping refreshes share one check
 - **WHEN** two refreshes run at the same time and the root answers within the limit
 - **THEN** both report the source online and the root was checked once
+
+#### Scenario: A panicking check reads offline then recovers
+- **WHEN** the check of a root panics and the next check succeeds
+- **THEN** the first reads offline at once and the next reads online
+
+#### Scenario: Slow root is waited for longer when a scan starts
+- **WHEN** a root answers after the refresh limit but within the scan-start limit
+- **THEN** the scan starts and scans that source
+
+#### Scenario: Timeout during a scan keeps the stored status
+- **WHEN** a refresh during a running scan gets no answer from an online source in time
+- **THEN** the source stays online, while a definite "not there" answer still marks it offline

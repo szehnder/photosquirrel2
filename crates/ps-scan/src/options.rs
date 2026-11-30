@@ -19,6 +19,8 @@ pub type VolumeUuidFn = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 
 /// How long a source's root check waits for an answer by default (ADR-0136).
 pub const ONLINE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longer wait when starting a scan (off the UI thread): a sleeping HDD or a slow NAS gets time to answer.
+pub const SCAN_START_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Resolves the poster-frame tool available now (ADR-0114: the configured one when it is a file, else `ffmpeg` on
 /// `PATH`).
@@ -84,6 +86,8 @@ pub struct ScanOptions {
     pub shot_quality_delay: Option<std::time::Duration>,
     /// How long checking whether a source's root is reachable waits before counting it offline (ADR-0136).
     pub online_check_timeout: Duration,
+    /// The same wait when a scan starts (ADR-0136); longer, because the start is off the UI thread.
+    pub scan_start_check_timeout: Duration,
     /// Overrides the volume UUID the online check compares with the recorded one (tests).
     pub volume_uuid: Option<VolumeUuidFn>,
 }
@@ -113,6 +117,7 @@ impl Default for ScanOptions {
             generations: ps_media::decoders::GENERATIONS,
             shot_quality_delay: Some(std::time::Duration::from_secs(10)),
             online_check_timeout: ONLINE_CHECK_TIMEOUT,
+            scan_start_check_timeout: SCAN_START_CHECK_TIMEOUT,
             volume_uuid: None,
         }
     }

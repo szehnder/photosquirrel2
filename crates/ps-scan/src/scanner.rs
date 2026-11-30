@@ -130,7 +130,7 @@ pub struct Scanner {
     shot_fill: Mutex<Option<std::thread::JoinHandle<()>>>,
     shot_fill_stop: Arc<std::sync::atomic::AtomicBool>,
     /// Roots whose online check has not returned (ADR-0136).
-    checking: Arc<Mutex<HashMap<PathBuf, Arc<CheckSlot>>>>,
+    checking: Arc<Mutex<HashMap<CheckKey, Arc<CheckSlot>>>>,
 }
 
 impl std::fmt::Debug for Scanner {
@@ -151,6 +151,31 @@ impl std::fmt::Debug for Scanner {
 struct CheckSlot {
     up: Mutex<Option<bool>>,
     done: parking_lot::Condvar,
+}
+
+/// A check is identified by the root and the volume UUID recorded for it.
+type CheckKey = (PathBuf, Option<String>);
+
+/// Owns one check's slot for the thread running it: whatever happens (an answer, or a panic that unwinds), the entry
+/// leaves the map, the slot gets an answer (offline when there was none) and the waiters wake.
+struct CheckGuard {
+    map: Arc<Mutex<HashMap<CheckKey, Arc<CheckSlot>>>>,
+    key: CheckKey,
+    slot: Arc<CheckSlot>,
+}
+
+impl CheckGuard {
+    fn finish(self, up: bool) {
+        *self.slot.up.lock() = Some(up);
+    }
+}
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.key);
+        self.slot.up.lock().get_or_insert(false);
+        self.slot.done.notify_all();
+    }
 }
 
 /// The online check itself: the root is a folder and, when a volume UUID was recorded and one is found now, they match.
@@ -483,56 +508,59 @@ impl Scanner {
         })
     }
 
-    /// Whether each source's root is reachable and is the same volume it was (ADR-0006), waiting at most
-    /// [`ScanOptions::online_check_timeout`] for the answers (ADR-0136). No answer means offline. Every root runs on
-    /// its own thread and all are waited for against one deadline, so a refresh takes at most the limit however many
-    /// mounts hang. A root whose earlier check has not returned is offline without another thread (a hung mount
-    /// leaves one parked thread, not one per refresh).
-    fn online_all(&self, records: &[SourceRecord]) -> Vec<bool> {
+    /// Whether each source's root is reachable and is the same volume it was (ADR-0006), waiting at most `limit`
+    /// for the answers (ADR-0136). `None` is no answer in time (a slow or hung mount), `Some(false)` a definite
+    /// "not a folder / not that volume". Every root runs on its own thread and all are waited for against one
+    /// deadline, so a check takes at most the limit however many mounts hang. A check already running for the same
+    /// root and recorded volume is joined, not repeated (a hung mount leaves one parked thread, not one per
+    /// refresh); a record with another volume UUID starts its own check, so a joiner never takes an answer that was
+    /// asked about a different drive.
+    fn online_all(&self, records: &[SourceRecord], limit: Duration) -> Vec<Option<bool>> {
         let opts = self.options();
-        let deadline = Instant::now() + opts.online_check_timeout;
+        let deadline = Instant::now() + limit;
         let mut slots = Vec::with_capacity(records.len());
         for r in records {
-            let root = path_from_bytes(&r.root);
+            let key: CheckKey = (path_from_bytes(&r.root), r.volume_uuid.clone());
             let mut checking = self.checking.lock();
-            // A check of this root already running (a stuck mount, or another caller's) is joined, not repeated.
-            if let Some(slot) = checking.get(&root) {
+            if let Some(slot) = checking.get(&key) {
                 slots.push(Some(slot.clone()));
                 continue;
             }
             let slot = Arc::new(CheckSlot::default());
-            let (fs, want, probe) = (
-                opts.fs.clone(),
-                r.volume_uuid.clone(),
-                opts.volume_uuid.clone(),
-            );
-            let (map, mine, key) = (self.checking.clone(), slot.clone(), root.clone());
+            let (fs, probe) = (opts.fs.clone(), opts.volume_uuid.clone());
+            let (map, mine, k) = (self.checking.clone(), slot.clone(), key.clone());
             let spawned = std::thread::Builder::new()
                 .name("source-online-check".into())
                 .spawn(move || {
-                    let up = root_is_online(&fs, &key, want.as_deref(), probe.as_deref());
-                    map.lock().remove(&key);
-                    *mine.up.lock() = Some(up);
-                    mine.done.notify_all();
+                    // A panic in the check drops the guard while unwinding: the root reads offline for this
+                    // check and the map entry goes, so the next check asks again.
+                    let guard = CheckGuard {
+                        map,
+                        key: k,
+                        slot: mine,
+                    };
+                    let up =
+                        root_is_online(&fs, &guard.key.0, guard.key.1.as_deref(), probe.as_deref());
+                    guard.finish(up);
                 });
             if spawned.is_err() {
                 slots.push(None);
                 continue;
             }
-            checking.insert(root, slot.clone());
+            checking.insert(key, slot.clone());
             slots.push(Some(slot));
         }
         slots
             .into_iter()
             .map(|slot| {
-                let Some(slot) = slot else { return false };
+                let slot = slot?;
                 let mut up = slot.up.lock();
                 while up.is_none() {
                     if slot.done.wait_until(&mut up, deadline).timed_out() {
                         break;
                     }
                 }
-                up.unwrap_or(false)
+                *up
             })
             .collect()
     }
@@ -542,16 +570,20 @@ impl Scanner {
     pub fn refresh_sources(&self) -> Result<Vec<SourceInfo>> {
         let mut changed = false;
         let records = self.records()?;
-        let up = self.online_all(&records);
+        let scanning = self.active_unfinished().is_some();
+        let up = self.online_all(&records, self.options().online_check_timeout);
         // An observer (another process owns the catalog, as for the CLI's read-only commands) cannot record a
         // status; it reports the fresh one without storing it.
         let observer = self.catalog.is_observer();
         let mut fresh = HashMap::new();
         for (r, up) in records.into_iter().zip(up) {
-            let status = if up {
-                SourceStatus::Online
-            } else {
-                SourceStatus::Offline
+            let status = match up {
+                Some(true) => SourceStatus::Online,
+                Some(false) => SourceStatus::Offline,
+                // No answer in time. A scan keeps the disk busy, so a slow answer then is not evidence the
+                // drive went away: the stored status stands (ADR-0136).
+                None if scanning => r.status,
+                None => SourceStatus::Offline,
             };
             fresh.insert(r.id, status);
             if status != r.status && !observer {
@@ -881,8 +913,10 @@ impl Scanner {
         self.refresh_poster_tool();
         let opts = self.options();
         let mut sources = Vec::with_capacity(records.len());
-        let ups = self.online_all(&records);
+        // A drive that is spinning up or a share that is slow to answer gets the longer start limit.
+        let ups = self.online_all(&records, opts.scan_start_check_timeout);
         for (r, online) in records.iter().zip(ups) {
+            let online = online.unwrap_or(false);
             let root = path_from_bytes(&r.root);
             if !online && r.status == SourceStatus::Online {
                 self.catalog.writer().submit(Command::SetSourceStatus {
