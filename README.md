@@ -96,7 +96,15 @@ updates), whether to keep itself up to date. **Nothing is sent before you answer
 - **What a check sends.** Once a day at most, and never in the first minute after you open the app, PhotoSquirrel
   downloads one small file, `update-manifest.json`, from this project's GitHub Releases. The request carries no
   identifier, no version, no cookie and nothing about your photos or catalog: GitHub sees an IP address and a
-  download, the same as opening the release page in a browser.
+  download, the same as opening the release page in a browser. On the **beta** channel (below) a check is two
+  requests of that kind, to two fixed addresses on the same site; they carry the same nothing.
+- **Releases arrive gradually.** A new release is offered to a few installations first and to everyone within
+  about five days, so that a fault reaches few copies and the project can pause it. Which group a copy is in is
+  decided on your computer from a random number that never leaves it; it is not sent and nothing about you is
+  learned. **Check for updates** gets the release at once.
+- **The beta channel.** Settings → General → Updates → **Update channel** → **Beta** gets early versions at once
+  (and release candidates), before everyone else, and they may have faults. Choosing it asks first, and a beta
+  version may upgrade your catalog so that going back is not possible. **Stable** is the default.
 - **Only genuine updates are installed.** The manifest is signed with the project's update key, which is built
   into the app; every download must match the size and SHA-256 the signed manifest gives. An older version is
   never offered.

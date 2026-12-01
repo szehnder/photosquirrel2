@@ -1,0 +1,19 @@
+# How the next release reaches installed copies (ADR-0131, docs/releasing.md "Rollout").
+# Read and validated by `cargo xtask update-manifest`, committed with the version bump, so the schedule of a
+# release is in its tag. Versions before staged rollouts ignore all of it and take every stable release at once.
+
+# "stable": publish as the latest release, as before. "beta": publish dark, as a GitHub pre-release whose
+# manifest is also copied to the `beta-channel` pointer; promote it later with the Rollout workflow. A version
+# with a suffix other than -rc.N (0.7.0-beta.1) is always dark.
+publish = "stable"
+
+# true: every copy is offered it at once, and its notice says so. Use it for the fix of a bad release.
+urgent = false
+
+# [hours after the release, percent of installations offered it]. At most eight, hours rising from 0, percent never
+# falling. A manual "Check for updates" and the beta channel get a release at once, whatever the percentage.
+steps = [[0, 5], [48, 25], [120, 100]]
+
+# Versions never to offer again, at most 16. After withdrawing a release, list it here in the fix's commit so that
+# copies that were offline at the time still drop it.
+withdrawn = []

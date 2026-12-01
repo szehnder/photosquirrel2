@@ -2,13 +2,15 @@
 
 How a release is built and published is in `.github/workflows/release.yml` (ADR-0030). This runbook covers the
 parts that need the owner: cutting a release, the macOS signing certificate (ADR-0128), the update key (ADR-0125),
-withdrawing a release, and what to do when a key is lost or exposed.
+how a release reaches installed copies and how to pause or withdraw it (ADR-0131), and what to do when a key is lost
+or exposed.
 
 ## Cutting a release
 
 1. Bump `version` in the root `Cargo.toml`, update `packaging/release-notes.md`, and commit. Rename "What's new
    since <previous>" to "What's new in <version>": that section becomes the in-app update notes (cut at a whole
-   bullet past 4,000 characters).
+   bullet past 4,000 characters). Check `packaging/rollout.toml` (see Rollout below): its schedule goes into the
+   signed manifest of this release, so it is part of the tag.
 2. Push the tag `v<version>`. The workflow builds every platform, then waits for approval of the `macos_signing`
    and `release-signing` deployments. Approve them in the run's page.
 3. The previous release that has an updater updates itself to this one on Linux, macOS and Windows
@@ -151,15 +153,143 @@ minisign -Vm m.json -p packaging/update-key.pub
 
 The trusted comment must read `photosquirrel-update <version>`.
 
+## Rollout (ADR-0131)
+
+A release does not have to reach every installed copy within a day. The signed manifest of a release carries a
+schedule, and each copy decides from it, with no server. Everything here is for installations that know about
+rollouts (see below for the others).
+
+### The schedule: `packaging/rollout.toml`
+
+Committed with the version bump, so the schedule of a release is in its tag. `cargo xtask update-manifest` reads and
+validates it (a bad file fails the release before anything is built):
+
+```toml
+publish = "stable"                       # or "beta": publish dark (below)
+urgent = false                           # true: every copy at once; for the fix of a bad release
+steps = [[0, 5], [48, 25], [120, 100]]   # [hours after the release, percent offered]
+withdrawn = []                           # versions never to offer again (below)
+```
+
+The default is 5% at the release, 25% after 48 hours and everyone after 120 hours. Each copy has a random number
+for each version, kept only on that computer, and is offered the version when its number is below the percentage in
+force. Time comes from GitHub's own reply to the check, not the computer's clock. A copy that is not offered yet
+reads "up to date"; **Check for updates** in Settings, the palette or the CLI gets the release at once (a pause
+excepted), and so does the beta channel. After the last step everyone has it. A check happens about once a day, so a
+step reaches a copy up to a day late.
+
+### Publishing dark: `publish = "beta"`
+
+A dark release is published as a GitHub **pre-release**, so the latest release (what stable copies read) is
+unchanged, and its manifest is also copied to one fixed address: the asset `update-manifest.json` of the release
+`beta-channel`. Copies on the **beta** channel (Settings > General > Updates) read that address as well as the latest
+release, take the release at once and also accept release candidates. A version with a suffix other than `-rc.N`
+(`0.7.0-beta.1`) is always published dark. The default, `"stable"`, publishes as the latest release as before.
+
+Create the `beta-channel` release once, before the first dark release (the release job refuses to publish dark
+without it). It is a pointer, not a download, and must stay a pre-release so that it is never the latest release:
+
+```bash
+gh release create beta-channel --prerelease --title "Beta channel pointer (not a download)" \
+  --notes "Holds only update-manifest.json, the manifest of the newest dark release. Not a download." \
+  update-manifest.json   # the current release's manifest, from its release page
+curl -sIL https://github.com/szehnder/photosquirrel2/releases/download/beta-channel/update-manifest.json | grep -i '^HTTP'
+gh release list --limit 3    # the newest stable release must still be marked Latest
+```
+
+### Controlling a rollout: the Rollout workflow
+
+Actions > Rollout (`.github/workflows/rollout.yml`) re-signs a published release's manifest with a changed schedule
+and replaces the release's asset. Copies see the change at their next daily check. Start it **from the release's
+tag**, because the `release-signing` environment admits only `v*` tags (any release tag at or after the first one
+with rollouts will do; the workflow file of that tag is the one that runs):
+
+```bash
+gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=promote
+gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=pause
+gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=resume
+gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=complete
+gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=withdraw -f fallback=0.6.0
+```
+
+| Action | What it does | Release flags |
+|---|---|---|
+| `promote` | A dark release becomes the latest release; its schedule restarts now. `-f steps=0:10,24:100` replaces the schedule. | pre-release off, latest |
+| `pause` | 0% for everyone: nobody is offered it, not even by "Check for updates"; a copy that has it staged holds it. | none |
+| `resume` | The schedule restarts now (the copies reached before the pause are the first again). | none |
+| `complete` | 100% now. | none |
+| `withdraw` | Never offer the version again (below). `fallback` is the last good version. | the version: pre-release; the fallback: latest |
+
+Unsure: **pause**. Bad: **withdraw**. A dry run (`-f dry_run=true`, any ref, for example `--ref main`) rehearses the
+whole workflow with a throwaway key: it never reads the update key and changes nothing.
+
+On the approval page of the `release-signing` deployment, check the inputs: the version, the action and, for
+withdraw, the fallback. The workflow's jobs follow the release's: `resign-text` (no secret) verifies the published
+manifest against `packaging/update-key.pub` and writes the new text, changing only `rollout`, `revision` (one
+higher) and `withdrawn`; `resign` (the only job with the key, read-only, compiling nothing) signs it with
+`packaging/sign-update-manifest.sh`; `publish` (the only job with write permission, no key) checks the signature and
+that nothing else changed (`packaging/check-resign.py`), replaces the asset, then sets the flags. It cannot sign new
+packages, notes or a new version. If `publish` fails part way, run the same action again.
+
+Why a signed `revision`: a copy ignores a manifest of a version it knows with a lower revision, so an older
+manifest of the same version (for example the 100% one after a pause) cannot undo a pause on a copy that saw the
+pause.
+
+### Seeing the ramp: `cargo xtask rollout-status`
+
+```bash
+cargo xtask rollout-status                  # the latest release
+cargo xtask rollout-status --tag v0.6.1
+```
+
+It prints the manifest's revision, the steps, the percentage in force now and GitHub's public download counts of
+the manifest and of each package. It asks GitHub, never an installation: the app reports nothing about itself. Read
+the counts like this:
+
+- The manifest's count on the latest release rises by about one per stable check, so its daily increase is roughly
+  the number of installations that check. The `beta-channel` asset's daily increase is the beta ones.
+- The macOS `.app.tar.gz` is downloaded only by the updater, so it is the cleanest sign that copies are taking the
+  release. The AppImage and the Windows setup mix updater and browser downloads.
+- Payload downloads divided by the daily checks should follow the schedule: near 5% in the first two days, then 25%,
+  then the rest.
+- Replacing an asset restarts its count, so the manifest's count restarts at each control action. Resumed
+  downloads, bots and mirrors inflate counts, and GitHub's counts can lag by hours.
+- This shows that a ramp is moving, not that the new version works. Nothing here measures failures: a person
+  decides to pause.
+
+### What reaches installed versions before staged rollouts
+
+Versions released before this feature ignore `rollout`, `revision` and `withdrawn`: they take every stable release at
+once, cannot be paused and read only the latest release. Only the GitHub pre-release flag stops them. A dark release
+protects them too (they never see it). The first release with rollouts cannot be ramped (its audience is all of
+those versions); the first ramped release is the one after it, and only for copies already on the first. Leave a week
+or two between them.
+
 ## Withdrawing a release
 
-Installed copies check GitHub's **latest** release, which skips prereleases. To stop offering a bad release:
+Unsure whether a release is bad: **pause** it (Rollout above) while you look. To stop offering a bad release:
 
-1. Edit the release on GitHub and tick **Set as a pre-release** (or delete its `update-manifest.json` asset).
-   `latest` falls back to the previous release, whose manifest offers nothing newer than what the fixed copies
-   have.
-2. Ship a fixed version as soon as possible. Copies that already installed the bad one are not moved back
-   (versions only move forward); a version that failed to start was already put back by itself.
+1. Run the Rollout workflow with `action=withdraw`, `version` the bad release and `fallback` the last good one. It
+   re-signs the fallback's manifest with the bad version in its `withdrawn` list, replaces that asset, flags the bad
+   release **Set as a pre-release** and the fallback as the latest release, and points the `beta-channel` pointer at
+   the fallback's manifest when it held the bad version. By hand, the flag alone does the first part: edit the bad
+   release on GitHub and tick **Set as a pre-release** (or delete its `update-manifest.json` asset), so that "latest"
+   falls back to the previous release.
+2. What that reaches:
+   - Versions with staged rollouts drop the offer **and the staged file** of the withdrawn version at their next
+     daily check, even when they already downloaded it, and never offer it again, not by "Check for updates"
+     either. A copy that is running the withdrawn version says so once and offers the guarded **Go back to** the
+     kept previous version (refused when a catalog upgrade makes that unsafe).
+   - Versions before staged rollouts only stop by the pre-release flag (step 1): copies that already staged the
+     bad update install it at their next quit. Nothing in this runbook reaches them.
+   - Nothing removes, disables or downgrades a version that is installed: versions only move forward, and an older
+     build may not open a catalog a newer one migrated. The `withdrawn` list stops offers and says so; it does not
+     remove anything.
+3. Ship the fix as a higher version **as soon as possible**, published `urgent`: set `urgent = true` in
+   `packaging/rollout.toml` for that commit (every copy is offered it at once) and add the bad version to its
+   `withdrawn` list, so that a copy that was offline during the incident, and still has the bad update staged, drops
+   it when it sees the fix. Set `urgent` back to `false` in the next commit. Copies that already installed the bad
+   version are moved to the fix, not back; a version that failed to start was already put back by itself.
 
 ## Rotating the update key
 

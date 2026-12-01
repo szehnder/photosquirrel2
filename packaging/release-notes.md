@@ -44,6 +44,10 @@ to their resized or re-exported JPEG copies.
 
 ### What's new in 0.6.1
 
+- **Updates arrive gradually, and there is a beta channel.** A new release is offered to a few installations first
+  and to everyone within about five days; **Check for updates** gets it at once. Settings → General → Updates has an
+  **Update channel**: Beta gets early versions at once, and may have faults. A beta check is two requests that carry
+  nothing about you.
 - **A reconnected drive shows up online again.** If a network drive or USB-C drive was away when you started
   PhotoSquirrel, its source stayed offline even after you plugged it back in. Now **Refresh** in the Sources
   header (and "Refresh sources" in the command palette) checks again, and PhotoSquirrel checks by itself when you

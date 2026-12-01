@@ -5,6 +5,7 @@ mod doctor;
 mod layering;
 mod macos_signing;
 mod package;
+mod rollout;
 mod screenshot;
 mod spec_coverage;
 mod timing;
@@ -22,6 +23,52 @@ use clap::{Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
+}
+
+#[derive(clap::Args)]
+struct UpdateManifestArgs {
+    #[command(subcommand)]
+    sub: Option<ManifestCmd>,
+    /// The folder holding the eight packages; the manifest is written there.
+    #[arg(long, required = true)]
+    packages: Option<PathBuf>,
+    /// The release tag, `v<workspace version>`.
+    #[arg(long, required = true)]
+    tag: Option<String>,
+    /// Write the manifest's exact text to this file, to be signed by `packaging/sign-update-manifest.sh`.
+    #[arg(long, value_name = "FILE")]
+    unsigned_out: Option<PathBuf>,
+    /// Local trials: write an envelope signed with a throwaway key, and its public key to this file.
+    #[arg(long, value_name = "FILE")]
+    throwaway_key: Option<PathBuf>,
+    /// Check the manifest against these public key files (repeatable).
+    #[arg(long = "check", value_name = "PUBKEY")]
+    check: Vec<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum ManifestCmd {
+    /// Re-sign a published manifest with a changed rollout: verify it first, change only `rollout`, `revision` and
+    /// `withdrawn`, and write the new manifest text for `packaging/sign-update-manifest.sh` (ADR-0131).
+    Resign {
+        /// The published `update-manifest.json` envelope.
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        #[arg(long, value_enum)]
+        action: rollout::Action,
+        /// Where to write the new manifest text.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// For `withdraw`: the version to withdraw (the input is the fallback's manifest).
+        #[arg(long, value_name = "VERSION")]
+        withdraw: Option<String>,
+        /// For `promote` and `resume`: the schedule, `<hours>:<percent>,...` (default: the manifest's own).
+        #[arg(long, value_name = "STEPS")]
+        steps: Option<String>,
+        /// When the re-signing happens, RFC 3339 `...Z` (default: now).
+        #[arg(long, value_name = "TIME")]
+        now: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -68,23 +115,25 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Write and sign a release's update-manifest.json, and/or check it against public keys (ADR-0125).
-    UpdateManifest {
-        /// The folder holding the eight packages; the manifest is written there.
+    /// Write a release's update manifest text (signed by `packaging/sign-update-manifest.sh`), and/or check a signed
+    /// one against public keys (ADR-0125, ADR-0132); `resign` changes the rollout of a published one (ADR-0131).
+    #[command(args_conflicts_with_subcommands = true)]
+    UpdateManifest(UpdateManifestArgs),
+    /// Print a release's rollout: revision, schedule, percentage in force and GitHub's public download counts
+    /// (ADR-0131). Uses nothing from installations.
+    RolloutStatus {
+        /// The release tag (`v0.6.1`); the latest release when left out.
         #[arg(long)]
-        packages: PathBuf,
-        /// The release tag, `v<workspace version>`.
-        #[arg(long)]
-        tag: String,
-        /// Write the manifest's exact text to this file, to be signed by `packaging/sign-update-manifest.sh`.
+        tag: Option<String>,
+        /// Read this recorded `gh api` release description instead of asking GitHub (tests, offline).
+        #[arg(long, value_name = "FILE", requires = "manifest")]
+        release_json: Option<PathBuf>,
+        /// Read this manifest envelope instead of downloading it.
         #[arg(long, value_name = "FILE")]
-        unsigned_out: Option<PathBuf>,
-        /// Local trials: write an envelope signed with a throwaway key, and its public key to this file.
-        #[arg(long, value_name = "FILE")]
-        throwaway_key: Option<PathBuf>,
-        /// Check the manifest against these public key files (repeatable).
-        #[arg(long = "check", value_name = "PUBKEY")]
-        check: Vec<PathBuf>,
+        manifest: Option<PathBuf>,
+        /// The time to evaluate the schedule at, RFC 3339 `...Z` (default: now).
+        #[arg(long, value_name = "TIME")]
+        now: Option<String>,
     },
     /// Fetch and check the AppImage runtime's pinned source archives into a folder (the release attaches them).
     RuntimeSources {
@@ -166,19 +215,54 @@ fn main() -> Result<()> {
         ),
         Cmd::Timing { runs } => timing::run(&root, runs),
         Cmd::RuntimeSources { out } => package::runtime_sources(&root, &out),
-        Cmd::UpdateManifest {
+        Cmd::UpdateManifest(UpdateManifestArgs {
+            sub:
+                Some(ManifestCmd::Resign {
+                    input,
+                    action,
+                    out,
+                    withdraw,
+                    steps,
+                    now,
+                }),
+            ..
+        }) => update_manifest::resign(
+            &root,
+            &input,
+            &out,
+            &rollout::ResignOptions {
+                action,
+                now: now.unwrap_or_else(update_manifest::now_rfc3339),
+                steps: steps.as_deref().map(rollout::parse_steps).transpose()?,
+                withdraw,
+            },
+        ),
+        Cmd::UpdateManifest(UpdateManifestArgs {
+            sub: None,
             packages,
             tag,
             unsigned_out,
             throwaway_key,
             check,
-        } => update_manifest::run(
+        }) => update_manifest::run(
             &root,
-            &packages,
-            &tag,
+            &packages.context("--packages is required")?,
+            &tag.context("--tag is required")?,
             unsigned_out.as_deref(),
             throwaway_key.as_deref(),
             &check,
+        ),
+        Cmd::RolloutStatus {
+            tag,
+            release_json,
+            manifest,
+            now,
+        } => rollout::status(
+            &root,
+            tag.as_deref(),
+            release_json.as_deref(),
+            manifest.as_deref(),
+            now.as_deref(),
         ),
         Cmd::MacosSigned {
             signed,

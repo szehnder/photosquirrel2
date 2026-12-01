@@ -1,0 +1,262 @@
+name: Rollout
+
+# Change how a published release reaches installed copies, with no server (ADR-0131): promote a dark release,
+# pause, resume or complete a rollout, or withdraw a bad release. Each action re-signs the release's update
+# manifest with a changed `rollout`, a higher `revision` or a longer `withdrawn` list, and replaces the manifest
+# asset. Run it by hand from the release's tag (the `release-signing` environment admits only `v*` tags):
+#
+#   gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=pause
+#
+# A run from any other ref is refused unless `dry_run` is ticked, which rehearses everything with a throwaway key,
+# never reads the update key and changes nothing.
+#
+# Jobs, as in the release workflow (ADR-0125, ADR-0132):
+#   resign-text  holds no secret: builds xtask, verifies the published manifest, writes the new manifest text.
+#   resign       the only job that reads the update key, in the protected environment, read-only, compiling nothing.
+#   resign-dry   the same script with a throwaway key, for a dry run.
+#   publish      the only job with write permission; holds no key and compiles nothing. It checks the signature with
+#                the stock minisign and that only the three fields changed, then replaces the asset and the flags.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The release to change, without the v (0.6.1). For withdraw: the bad version."
+        required: true
+        type: string
+      action:
+        description: "promote: a dark release becomes the latest and its ramp restarts. pause: 0% for everyone. resume: restart the schedule. complete: 100% now. withdraw: stop offering the version."
+        required: true
+        type: choice
+        options: [promote, pause, resume, complete, withdraw]
+      fallback:
+        description: "withdraw only: the last good version, whose manifest becomes the latest (0.6.0)"
+        required: false
+        type: string
+        default: ""
+      steps:
+        description: "promote and resume only: the schedule as <hours>:<percent>,... (default: the release's own)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Rehearse with a throwaway key: nothing is signed with the update key or changed"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Two runs must not interleave: each reads the manifest the other replaces.
+concurrency:
+  group: rollout
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resign-text:
+    name: Write the re-signed manifest text
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ inputs.version }}
+      ACTION: ${{ inputs.action }}
+      FALLBACK: ${{ inputs.fallback }}
+      STEPS: ${{ inputs.steps }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Check the inputs and the ref
+        run: |
+          # Inputs reach the shell only through the environment, never inside the script text.
+          if [ "$DRY_RUN" != true ] && [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::run this workflow from a release tag (gh workflow run rollout.yml --ref v<version> ...): the release-signing environment admits only v* tags. Tick dry_run to rehearse from another ref."
+            exit 1
+          fi
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          [[ "$VERSION" =~ $semver ]] || { echo "::error::version must look like 0.6.1"; exit 1; }
+          if [ "$ACTION" = withdraw ]; then
+            [[ "$FALLBACK" =~ $semver ]] || { echo "::error::withdraw needs fallback, the last good version"; exit 1; }
+            [ "$FALLBACK" != "$VERSION" ] || { echo "::error::the fallback must not be the version being withdrawn"; exit 1; }
+          elif [ -n "$FALLBACK" ]; then
+            echo "::error::fallback is for withdraw only"; exit 1
+          fi
+          if [ -n "$STEPS" ]; then
+            [[ "$ACTION" = promote || "$ACTION" = resume ]] || { echo "::error::steps is for promote and resume only"; exit 1; }
+            [[ "$STEPS" =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]] || { echo "::error::steps must look like 0:5,48:25,120:100"; exit 1; }
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ff7f6a3374ce205788da40198ec918bd5d67aea7 # 1.99.0
+      # xtask's compiled dependencies, kept between runs. No secret is readable in this job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xtask
+      - name: Download the published manifest and write the new text
+        run: |
+          # The manifest to change: the version's own, or for withdraw the fallback's.
+          if [ "$ACTION" = withdraw ]; then target=$FALLBACK; else target=$VERSION; fi
+          mkdir -p input
+          curl -fsSL --retry 3 -o input/update-manifest.json \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${target}/update-manifest.json"
+          args=(--input input/update-manifest.json --action "$ACTION" --out resign-text.json)
+          if [ "$ACTION" = withdraw ]; then args+=(--withdraw "$VERSION"); fi
+          if [ -n "$STEPS" ]; then args+=(--steps "$STEPS"); fi
+          # Verifies the input against packaging/update-key.pub and update-key-next.pub, then changes only
+          # rollout, revision and withdrawn.
+          cargo xtask update-manifest resign "${args[@]}"
+          {
+            echo "### Rollout: $ACTION $VERSION"
+            echo
+            echo "Re-signing the manifest of v${target} (dry run: $DRY_RUN)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$target" > target.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: resign-text
+          path: |
+            resign-text.json
+            input/update-manifest.json
+            target.txt
+          if-no-files-found: error
+
+  # The only job that reads the update key: the protected environment, read-only, compiling nothing. It runs the
+  # distribution's minisign and one script from this repository on the text written above.
+  resign:
+    name: Sign the manifest
+    needs: resign-text
+    if: >-
+      always() && needs.resign-text.result == 'success' && !inputs.dry_run &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: resign-text
+          path: text
+      - name: Install minisign
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+      - name: Sign and check the manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_PASSWORD: ${{ secrets.UPDATE_SIGNING_PASSWORD }}
+        run: >-
+          bash packaging/sign-update-manifest.sh text/resign-text.json update-manifest.json
+          --trusted packaging/update-key.pub packaging/update-key-next.pub
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: resigned-manifest
+          path: update-manifest.json
+          if-no-files-found: error
+
+  # A dry run: the same script with a throwaway key it generates. The update key is never read.
+  resign-dry:
+    name: Sign the manifest (dry run, throwaway key)
+    needs: resign-text
+    if: always() && needs.resign-text.result == 'success' && inputs.dry_run
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: resign-text
+          path: text
+      - name: Install minisign
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+      - name: Sign with a throwaway key and check the manifest
+        run: >-
+          bash packaging/sign-update-manifest.sh text/resign-text.json update-manifest.json
+          --throwaway dry-run-update-key.pub
+      - name: Check that only the rollout fields changed
+        run: python3 packaging/check-resign.py text/input/update-manifest.json update-manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: resigned-manifest-dry-run
+          path: |
+            update-manifest.json
+            dry-run-update-key.pub
+          if-no-files-found: error
+
+  # The only job with write permission. It holds no key and compiles nothing: stock minisign and stock Python.
+  publish:
+    name: Check and replace the release's manifest
+    needs: [resign-text, resign]
+    if: >-
+      always() && needs.resign-text.result == 'success' && needs.resign.result == 'success' &&
+      !inputs.dry_run
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      ACTION: ${{ inputs.action }}
+      FALLBACK: ${{ inputs.fallback }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: resign-text
+          path: text
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: resigned-manifest
+          path: signed
+      # The signature over the exact manifest text, by either built-in key slot, as the release job checks it.
+      - name: Check the signature
+        run: |
+          sudo apt-get install -y -qq minisign >/dev/null
+          python3 - <<'PY'
+          import json
+          e = json.load(open("signed/update-manifest.json"))
+          open("signed/m.json", "w").write(e["manifest"])
+          open("signed/m.json.minisig", "w").write(e["signature"])
+          PY
+          verified=""
+          for key in packaging/update-key.pub packaging/update-key-next.pub; do
+            key_line=$(grep -v '^untrusted comment:' "$key" | grep -v '^none$' | head -n 1 || true)
+            if [ -n "$key_line" ] && minisign -Vm signed/m.json -P "$key_line"; then verified=$key; break; fi
+          done
+          if [ -z "$verified" ]; then echo "::error::the re-signed manifest is not signed by a trusted update key"; exit 1; fi
+      # Only rollout, revision and withdrawn may differ from what is published, and the revision rises by one.
+      - name: Check what changed
+        run: python3 packaging/check-resign.py text/input/update-manifest.json signed/update-manifest.json
+      - name: Replace the manifest and set the release flags
+        run: |
+          target=$(cat text/target.txt)
+          # The asset first, the flags second: if a later step fails the run can be repeated.
+          gh release upload "v${target}" signed/update-manifest.json --clobber
+          case "$ACTION" in
+            promote)
+              gh release edit "v${VERSION}" --prerelease=false --latest
+              ;;
+            withdraw)
+              gh release edit "v${VERSION}" --prerelease
+              gh release edit "v${FALLBACK}" --prerelease=false --latest
+              ;;
+          esac
+          # The beta pointer follows when it holds this version (or, for withdraw, the withdrawn one).
+          if gh release download beta-channel -p update-manifest.json -O pointer.json --clobber 2>/dev/null; then
+            held=$(python3 -c 'import json; print(json.loads(json.load(open("pointer.json"))["manifest"])["version"])')
+            if [ "$held" = "$VERSION" ] || [ "$held" = "$target" ]; then
+              gh release upload beta-channel signed/update-manifest.json --clobber
+              echo "The beta-channel pointer held $held and now has the re-signed manifest." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "Replaced the manifest of v${target}: $ACTION $VERSION." >> "$GITHUB_STEP_SUMMARY"

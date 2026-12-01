@@ -12,6 +12,7 @@ serde_json.workspace = true
 toml.workspace = true
 ureq.workspace = true
 sha2.workspace = true
+semver = "1"
 # The update manifest (ADR-0125): its format and verification come from ps-update; minisign signs it.
 ps-update.workspace = true
 minisign = "0.10"

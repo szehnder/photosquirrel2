@@ -2618,6 +2618,9 @@ mod tests {
             "AppImage",
             "sudo apt install",
             "archives are not changed",
+            "gradually",
+            "beta",
+            "two requests",
         ] {
             assert!(
                 section.contains(needle),
@@ -2649,6 +2652,215 @@ mod tests {
             assert!(
                 runbook.contains(needle),
                 "the runbook does not name {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_release_packaging_release_job_publishes_to_beta_or_stable() {
+        let text = release_workflow();
+        let release = workflow_job(&text, "release");
+        let create = &release[release
+            .find("- name: Create the release")
+            .expect("the create step")..];
+        // `publish` comes from the checked-in file, and only "stable" and "beta" are accepted.
+        assert!(
+            create.contains("tomllib.load(open(\"packaging/rollout.toml\", \"rb\"))[\"publish\"]")
+        );
+        assert!(create.contains("stable | beta) ;;"), "{create}");
+        assert!(create.contains("publish must be"), "any other value fails");
+        // Beta, or a suffix other than -rc.N, is a pre-release whose manifest replaces the beta-channel asset.
+        assert!(create.contains(
+            "if [ \"$publish\" = beta ] || [[ \"$version\" == *-* && \"$version\" != *-rc.* ]]; then dark=true; fi"
+        ));
+        assert!(create.contains("prerelease=\"--prerelease\""));
+        assert!(
+            create
+                .contains("gh release upload beta-channel packages/update-manifest.json --clobber")
+        );
+        // The pointer must exist before anything is published, so a missing one fails early.
+        let view = create
+            .find("gh release view beta-channel")
+            .expect("pointer check");
+        let made = create.find("gh release create").expect("create");
+        assert!(
+            view < made,
+            "the pointer is checked before the release is created"
+        );
+        // Stable creates the latest release: no --prerelease unless dark, and `--latest` is never forced off.
+        assert!(!create.contains("--latest=false"));
+        // The write permission stays on this job alone.
+        assert!(release.contains("contents: write"));
+        assert_eq!(text.matches("contents: write").count(), 1);
+        // The schedule file the job reads exists and is valid.
+        crate::rollout::load(&root()).expect("packaging/rollout.toml is valid");
+    }
+
+    /// A job's `uses:` lines are pinned to a full commit.
+    fn assert_actions_pinned(text: &str) {
+        for line in text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- uses:"))
+        {
+            let spec = line.split("uses:").nth(1).expect("uses").trim();
+            let (_, rev) = spec.split_once('@').expect("an action with a revision");
+            let sha = rev.split_whitespace().next().expect("a revision");
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{line}: not pinned to a commit"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_release_packaging_control_workflow_isolated() {
+        let text =
+            fs::read_to_string(root().join(".github/workflows/rollout.yml")).expect("rollout.yml");
+        // Started by hand only, from a release tag unless it is a dry run.
+        let on = &text[text.find("\non:\n").expect("on") + 1
+            ..text.find("\npermissions:\n").expect("permissions")];
+        assert!(on.contains("workflow_dispatch:"));
+        for trigger in [
+            "push:",
+            "pull_request",
+            "schedule:",
+            "workflow_run",
+            "release:",
+        ] {
+            assert!(
+                !on.contains(trigger),
+                "rollout.yml must not start on {trigger}"
+            );
+        }
+        for action in ["promote", "pause", "resume", "complete", "withdraw"] {
+            assert!(on.contains(action), "{action}");
+        }
+        assert!(text.contains("[ \"$DRY_RUN\" != true ] && [[ \"$GITHUB_REF\" != refs/tags/v* ]]"));
+        assert!(text.contains("concurrency:\n  group: rollout\n  cancel-in-progress: false"));
+        assert!(text.starts_with("name: Rollout\n"));
+        assert!(text.contains("permissions:\n  contents: read\n"));
+        // Only the signing job references the key, in the protected environment, read-only, compiling nothing.
+        let sign = workflow_job(&text, "resign");
+        for secret in [
+            "secrets.UPDATE_SIGNING_KEY",
+            "secrets.UPDATE_SIGNING_PASSWORD",
+        ] {
+            assert_eq!(
+                text.matches(secret).count(),
+                1,
+                "{secret} outside the signing job"
+            );
+            assert!(sign.contains(secret), "{secret}");
+        }
+        assert!(sign.contains("environment: release-signing"));
+        assert!(sign.contains("contents: read") && !sign.contains("contents: write"));
+        assert!(
+            sign.contains("startsWith(github.ref, 'refs/tags/v')")
+                && sign.contains("!inputs.dry_run")
+        );
+        for forbidden in ["cargo", "rust-toolchain", "rust-cache"] {
+            assert!(
+                !sign.contains(forbidden),
+                "{forbidden} in the job that holds the key"
+            );
+        }
+        assert!(sign.contains(
+            "bash packaging/sign-update-manifest.sh text/resign-text.json update-manifest.json"
+        ));
+        assert!(sign.contains("--trusted packaging/update-key.pub packaging/update-key-next.pub"));
+        // The text it signs is written by a job without secrets or an environment, which builds xtask.
+        let write = workflow_job(&text, "resign-text");
+        assert!(write.contains("cargo xtask update-manifest resign"));
+        assert!(!write.contains("secrets.") && !write.contains("environment:"));
+        assert!(write.contains("contents: read") && !write.contains("contents: write"));
+        // The dry run uses a throwaway key and never the update key.
+        let dry = workflow_job(&text, "resign-dry");
+        assert!(
+            dry.contains("--throwaway dry-run-update-key.pub") && dry.contains("inputs.dry_run")
+        );
+        assert!(
+            !dry.contains("secrets.") && !dry.contains("environment:") && !dry.contains("cargo")
+        );
+        // Publishing: the only write permission, no key, no environment, nothing compiled, after the check.
+        let publish = workflow_job(&text, "publish");
+        assert_eq!(text.matches("contents: write").count(), 1);
+        assert!(publish.contains("contents: write"));
+        assert!(!publish.contains("secrets.") && !publish.contains("environment:"));
+        for forbidden in ["cargo", "rust-toolchain", "rust-cache"] {
+            assert!(
+                !publish.contains(forbidden),
+                "{forbidden} in the publishing job"
+            );
+        }
+        assert!(publish.contains("needs: [resign-text, resign]"));
+        assert!(publish.contains("!inputs.dry_run"));
+        let (signature, changed, upload) = (
+            publish
+                .find("minisign -Vm signed/m.json")
+                .expect("signature check"),
+            publish
+                .find("packaging/check-resign.py")
+                .expect("field check"),
+            publish.find("gh release upload").expect("upload"),
+        );
+        assert!(
+            signature < changed && changed < upload,
+            "checks come before the upload"
+        );
+        assert!(
+            publish.contains("--prerelease=false --latest") && publish.contains("gh release edit")
+        );
+        // Every checkout keeps no credentials, and every action is pinned to a commit.
+        assert_eq!(
+            text.matches("actions/checkout@").count(),
+            text.matches("persist-credentials: false").count()
+        );
+        assert_actions_pinned(&text);
+        // The same holds for the release workflow's own actions.
+        assert_actions_pinned(&release_workflow());
+    }
+
+    #[test]
+    fn scenario_release_packaging_runbook_covers_rollout_control() {
+        let runbook = fs::read_to_string(root().join("docs/releasing.md")).expect("runbook");
+        assert!(runbook.contains("## Rollout"), "no Rollout section");
+        let rollout = &runbook[runbook.find("## Rollout").expect("section")..];
+        for needle in [
+            "rollout.yml",
+            "packaging/rollout.toml",
+            "beta-channel",
+            "cargo xtask rollout-status",
+            "promote",
+            "pause",
+            "resume",
+            "complete",
+            "withdraw",
+            "gh workflow run rollout.yml --ref v",
+            "release-signing",
+        ] {
+            assert!(
+                rollout.contains(needle),
+                "the Rollout section lacks {needle:?}"
+            );
+        }
+        // Withdrawing says what reaches versions without rollout support, and the fix's own steps.
+        let withdrawing = runbook
+            .split("## Withdrawing a release")
+            .nth(1)
+            .and_then(|s| s.split("\n## ").next())
+            .expect("a withdrawing section");
+        // Line wraps do not matter.
+        let withdrawing = withdrawing.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "Set as a pre-release",
+            "before staged rollouts",
+            "withdrawn",
+            "urgent",
+            "does not remove",
+        ] {
+            assert!(
+                withdrawing.contains(needle),
+                "the withdrawing section lacks {needle:?}"
             );
         }
     }

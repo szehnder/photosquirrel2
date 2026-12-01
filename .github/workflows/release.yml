@@ -529,12 +529,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          # A release candidate (`-rc.N`) is a normal release, so installed candidates update to the next one and its
-          # round trip updates the previous candidate for real. Any other suffix (`-beta.1`) is a pre-release, which
-          # installed copies never see (they read the latest release).
+          # Where the release is published is `publish` in packaging/rollout.toml (ADR-0131): "stable" is the
+          # latest release, which every installed copy reads; "beta" is dark, a GitHub pre-release that only the
+          # beta channel finds, through the manifest copied to the `beta-channel` pointer release. A version
+          # with a suffix other than -rc.N (`-beta.1`) is always dark. A release candidate (`-rc.N`) is a
+          # normal release otherwise, so installed candidates update to the next one and its round trip updates
+          # the previous candidate for real.
+          publish=$(python3 -c 'import tomllib; print(tomllib.load(open("packaging/rollout.toml", "rb"))["publish"])')
+          case "$publish" in
+            stable | beta) ;;
+            *) echo "::error::packaging/rollout.toml: publish must be \"stable\" or \"beta\", not \"$publish\""; exit 1 ;;
+          esac
+          dark=false
+          if [ "$publish" = beta ] || [[ "$version" == *-* && "$version" != *-rc.* ]]; then dark=true; fi
           prerelease=""
-          if [[ "$version" == *-* && "$version" != *-rc.* ]]; then prerelease="--prerelease"; fi
+          if [ "$dark" = true ]; then
+            prerelease="--prerelease"
+            # The pointer is created once by the owner (docs/releasing.md); check it before anything is published.
+            gh release view beta-channel >/dev/null \
+              || { echo "::error::the beta-channel release does not exist: create it once (docs/releasing.md, Rollout)"; exit 1; }
+          fi
           gh release create "$GITHUB_REF_NAME" packages/PhotoSquirrel-* packages/*.crate packages/runtime-source/* \
             packages/update-manifest.json \
             $prerelease \
             --title "PhotoSquirrel $version" --notes-file notes.md
+          if [ "$dark" = true ]; then
+            # The beta channel reads this one fixed address: the manifest of the newest dark release.
+            gh release upload beta-channel packages/update-manifest.json --clobber
+            echo "Published dark: a pre-release, with its manifest copied to the beta-channel release." >> "$GITHUB_STEP_SUMMARY"
+          fi
