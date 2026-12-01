@@ -20,7 +20,9 @@ or exposed.
 ### Release candidates
 
 Before a release that changes how updates install, cut candidates: `0.4.0-rc.1`, then `0.4.0-rc.2`. A candidate is
-published as a normal release, not a GitHub pre-release, because installed copies read only the latest release:
+published as a normal release, not a GitHub pre-release, because installed copies read only the latest release (with
+`publish = "beta"` in `packaging/rollout.toml` a candidate is published dark instead, and only the beta channel
+finds it; see Rollout):
 
 - Installed `rc.1` copies (with updates on) find `rc.2` within a day, and its notes come from the "What's new in
   0.4.0" section (a candidate's own "What's new in 0.4.0-rc.2" section wins if there is one).
