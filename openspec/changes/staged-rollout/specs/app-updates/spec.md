@@ -60,7 +60,7 @@ A scheduled check SHALL offer a version that has a rollout only when the install
 - **THEN** the version is offered and handled like any available update
 
 ### Requirement: Rollout time comes from the check
-The time used to evaluate a rollout SHALL be the date the release host states in its first response to the check, not the computer's clock. When that response states no readable date, the time since the start SHALL be taken as the time since this installation first saw the version, measured on the computer's clock, so a clock set ahead gains nothing.
+The time used to evaluate a rollout SHALL be the date the release host states in its first response to the check, not the computer's clock. When that response states no readable date, or one more than a day from the computer's clock, the time since the start SHALL be taken as the time since this installation first saw the version, so a clock set ahead gains nothing.
 
 #### Scenario: Clock set ahead gets nothing early
 - **WHEN** the computer's clock is 30 days ahead, the response's date is 1 h after the rollout's start, and the installation's bucket is 40 with 5% in force for the first 120 h
@@ -69,6 +69,10 @@ The time used to evaluate a rollout SHALL be the date the release host states in
 #### Scenario: Response without a date
 - **WHEN** the response states no date, the computer's clock is 30 days ahead of the rollout's start, and this installation first saw the version 1 h ago with a bucket of 40 and the same schedule
 - **THEN** a scheduled check offers nothing, and a scheduled check 120 h after the first sighting offers the version
+
+#### Scenario: Date far from the clock is ignored
+- **WHEN** the rollout began 30 days before the computer's clock says it is now, the response's date is that old, and the installation's bucket is 40 with 5% in force for the first 120 h
+- **THEN** a scheduled check offers nothing, and one 121 h after the first sighting offers the version
 
 ### Requirement: Manual check skips the ramp
 "Check for updates", in the application or the CLI, SHALL offer a newer version whatever the installation's bucket, unless its rollout is paused or the version is withdrawn. A version offered this way SHALL stay offered at later scheduled checks.
@@ -117,16 +121,20 @@ A verified manifest MAY list withdrawn versions. The application SHALL honour th
 - **WHEN** an installation of 0.5.0 has 0.5.1 staged, and a check finds the 0.5.0 manifest at revision 1 listing 0.5.1 as withdrawn
 - **THEN** the staged file is removed, nothing is installed at quit, a manual check does not offer 0.5.1, and 0.5.2 is offered once it is published
 
+#### Scenario: Withdrawal leaves a copy that saw the bad version where it is
+- **WHEN** an installation of 0.5.0 saw 0.5.2 while it was the latest release, and the latest release is then 0.5.1 with 0.5.2 withdrawn
+- **THEN** the copy is not offered 0.5.1, its newest accepted version stays 0.5.2, and a copy that never saw 0.5.2 is offered 0.5.1
+
 #### Scenario: Withdrawal never downgrades
 - **WHEN** an installation running 0.5.1 accepts a manifest that lists 0.5.1 as withdrawn
 - **THEN** no file of the installation changes and no version is installed
 
 ### Requirement: Notice on a withdrawn installed version
-When the installed version is listed as withdrawn, the application SHALL show a notice, once per version and dismissible, that names the version, says that a corrected version is installed as soon as it is published, and offers the guarded "Go back to <previous>" when a previous version is kept.
+When the installed version is listed as withdrawn, the application SHALL show a notice, once per version and dismissible, that names the version, says that a corrected version will be installed as soon as it is published when automatic updates are on and offered otherwise, and offers the guarded "Go back to <previous>" when a previous version is kept.
 
 #### Scenario: Installed withdrawn version shows a notice
 - **WHEN** an installation running 0.5.1 with 0.5.0 kept accepts a manifest that lists 0.5.1 as withdrawn, and is restarted after the notice is dismissed
-- **THEN** the notice names 0.5.1 and offers "Go back to 0.5.0", and it is not shown again after the restart
+- **THEN** the notice names 0.5.1 and offers "Go back to 0.5.0", it says a corrected version will be installed with automatic updates on and offered with Tell me or Off, and it is not shown again after the restart
 
 ### Requirement: Update channels
 The application SHALL have a stable and a beta update channel. On stable, a check SHALL request the stable manifest address only. On beta, it SHALL also request one fixed beta manifest address on the same host, apply every manifest rule to both, and use the manifest with the newer version, then revision. Beta SHALL accept versions with a pre-release part and SHALL treat a rollout that is not paused as 100 percent.
@@ -159,7 +167,11 @@ Rollout, revision, withdrawal and channel rules SHALL only remove offers. A vers
 - **THEN** the first check reports "update manifest signature is not valid", the second reads "up to date", and nothing is downloaded
 
 ### Requirement: Rollout shown in the update status
-The update status, in Settings and the CLI, SHALL show the channel. For a newer version this installation is not offered yet, it SHALL say that the version is rolling out and that "Check for updates" gets it now, or that it is paused. It SHALL NOT show the seed or the bucket.
+The update status, in Settings and the CLI, SHALL show the channel. For a newer version this installation is not offered yet, it SHALL say that the version is rolling out and that "Check for updates" gets it now, or that it is paused. It SHALL NOT show the seed or the bucket, and SHALL NOT call a version paused unless its percentage in force is known to be 0.
+
+#### Scenario: Unknown time does not read as a pause
+- **WHEN** a manifest's schedule has 0% at hour 0 and a ramp after it, and the check has neither a usable date nor a first sighting of that version
+- **THEN** the status says the version is rolling out, and a schedule of a single 0% step still reads as paused
 
 #### Scenario: Status names a version that is rolling out
 - **WHEN** a scheduled check on the stable channel finds 0.5.1 with 5% in force on an installation whose bucket is 40, and the update status is read

@@ -241,7 +241,7 @@ For a withdrawn version, a copy:
 - never offers it (row 1), not by a manual check either;
 - drops `state.available` and the staged file for it, and clears `held`, `manual_choice` and `install_on_quit`;
 - when it is **running** that version, shows one dismissible notice: "PhotoSquirrel 0.5.1 was withdrawn by its
-  publisher. A corrected version will be installed as soon as it is published." with **Go back to 0.5.0** when a
+  publisher. A corrected version will be installed as soon as it is published." (offered, not installed, when automatic updates are not on) with **Go back to 0.5.0** when a
   previous version is kept. That button is the existing guarded rollback (ADR-0126): it is refused when the catalog
   was upgraded past what the previous version opens.
 

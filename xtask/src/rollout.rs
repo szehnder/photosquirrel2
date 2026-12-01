@@ -135,14 +135,23 @@ pub enum Action {
 }
 
 /// Options of [`resign`].
+#[derive(Clone)]
 pub struct ResignOptions {
     pub action: Action,
     /// RFC 3339 `...Z`: when the re-signing happens.
     pub now: String,
     /// For promote and resume: the schedule to use instead of the manifest's own.
     pub steps: Option<Vec<Step>>,
+    /// The schedule of `packaging/rollout.toml` in the tag the workflow runs from. Promote and resume use it when
+    /// the manifest is paused (a single 0% step) and no `steps` are given, so that they never re-sign a pause.
+    pub tag_steps: Option<Vec<Step>>,
     /// For withdraw: the bad version.
     pub withdraw: Option<String>,
+}
+
+/// Whether a schedule is a pause: one step at 0%.
+pub fn is_pause(steps: &[Step]) -> bool {
+    matches!(steps, [s] if s.percent == 0)
 }
 
 /// `hours:percent,hours:percent` as steps.
@@ -205,7 +214,24 @@ pub fn resign(envelope: &[u8], key_lines: &[String], o: &ResignOptions) -> Resul
     };
     match o.action {
         Action::Promote | Action::Resume => {
-            let steps = o.steps.clone().unwrap_or_else(|| own_steps(&m));
+            let steps = match o.steps.clone() {
+                Some(steps) => steps,
+                None => {
+                    let own = own_steps(&m);
+                    if !is_pause(&own) {
+                        own
+                    } else {
+                        // Resuming or promoting a paused release must not re-sign the pause: use the tag's file.
+                        match o.tag_steps.clone().filter(|t| !is_pause(t)) {
+                            Some(tag) => tag,
+                            None => bail!(
+                                "the manifest is paused (one 0% step) and {FILE} gives no schedule to resume \
+                                 with: pass --steps <hours>:<percent>,... (or use complete)"
+                            ),
+                        }
+                    }
+                }
+            };
             m.rollout = Some(Rollout {
                 start: o.now.clone(),
                 steps,

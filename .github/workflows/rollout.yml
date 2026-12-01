@@ -35,7 +35,7 @@ on:
         type: string
         default: ""
       steps:
-        description: "promote and resume only: the schedule as <hours>:<percent>,... (default: the release's own)"
+        description: "promote and resume only: the schedule as <hours>:<percent>,... Default: the manifest's own schedule, or, when it is paused (one 0% step), the schedule of packaging/rollout.toml in the tag this runs from; refused when that is no usable schedule either"
         required: false
         type: string
         default: ""
@@ -146,6 +146,17 @@ jobs:
           path: text
       - name: Install minisign
         run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+      # Before the key is used: the text to sign must differ from the manifest that is really published only in
+      # rollout, revision and withdrawn. The published copy is fetched here and verified with the stock minisign;
+      # nothing from the earlier job is trusted but the text itself, which is compared with it.
+      - name: Check what will be signed against the published manifest
+        run: |
+          target=$(cat text/target.txt)
+          [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad target version"; exit 1; }
+          curl -fsSL --retry 3 -o published.json \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${target}/update-manifest.json"
+          bash packaging/verify-envelope.sh published.json
+          python3 packaging/check-resign.py published.json text/resign-text.json
       - name: Sign and check the manifest
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -177,12 +188,20 @@ jobs:
           path: text
       - name: Install minisign
         run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+      - name: Check what will be signed against the published manifest
+        run: |
+          target=$(cat text/target.txt)
+          [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad target version"; exit 1; }
+          curl -fsSL --retry 3 -o published.json \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${target}/update-manifest.json"
+          bash packaging/verify-envelope.sh published.json
+          python3 packaging/check-resign.py published.json text/resign-text.json
       - name: Sign with a throwaway key and check the manifest
         run: >-
           bash packaging/sign-update-manifest.sh text/resign-text.json update-manifest.json
           --throwaway dry-run-update-key.pub
       - name: Check that only the rollout fields changed
-        run: python3 packaging/check-resign.py text/input/update-manifest.json update-manifest.json
+        run: python3 packaging/check-resign.py published.json update-manifest.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resigned-manifest-dry-run
@@ -218,25 +237,19 @@ jobs:
         with:
           name: resigned-manifest
           path: signed
-      # The signature over the exact manifest text, by either built-in key slot, as the release job checks it.
-      - name: Check the signature
+      # Nothing from the earlier jobs is trusted: the published manifest is fetched again and verified with the stock
+      # minisign against the repository's key slots, the re-signed one is verified the same way, and only then
+      # are the two compared, so that only rollout, revision (one higher) and withdrawn differ.
+      - name: Check the signatures and what changed
         run: |
-          sudo apt-get install -y -qq minisign >/dev/null
-          python3 - <<'PY'
-          import json
-          e = json.load(open("signed/update-manifest.json"))
-          open("signed/m.json", "w").write(e["manifest"])
-          open("signed/m.json.minisig", "w").write(e["signature"])
-          PY
-          verified=""
-          for key in packaging/update-key.pub packaging/update-key-next.pub; do
-            key_line=$(grep -v '^untrusted comment:' "$key" | grep -v '^none$' | head -n 1 || true)
-            if [ -n "$key_line" ] && minisign -Vm signed/m.json -P "$key_line"; then verified=$key; break; fi
-          done
-          if [ -z "$verified" ]; then echo "::error::the re-signed manifest is not signed by a trusted update key"; exit 1; fi
-      # Only rollout, revision and withdrawn may differ from what is published, and the revision rises by one.
-      - name: Check what changed
-        run: python3 packaging/check-resign.py text/input/update-manifest.json signed/update-manifest.json
+          sudo apt-get update -qq && sudo apt-get install -y -qq minisign >/dev/null
+          target=$(cat text/target.txt)
+          [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad target version"; exit 1; }
+          curl -fsSL --retry 3 -o published.json \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${target}/update-manifest.json"
+          bash packaging/verify-envelope.sh published.json
+          bash packaging/verify-envelope.sh signed/update-manifest.json
+          python3 packaging/check-resign.py published.json signed/update-manifest.json
       - name: Replace the manifest and set the release flags
         run: |
           target=$(cat text/target.txt)

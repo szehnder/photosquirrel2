@@ -2796,7 +2796,7 @@ mod tests {
         assert!(publish.contains("!inputs.dry_run"));
         let (signature, changed, upload) = (
             publish
-                .find("minisign -Vm signed/m.json")
+                .find("verify-envelope.sh signed/update-manifest.json")
                 .expect("signature check"),
             publish
                 .find("packaging/check-resign.py")
@@ -2810,6 +2810,34 @@ mod tests {
         assert!(
             publish.contains("--prerelease=false --latest") && publish.contains("gh release edit")
         );
+        // M1: the published manifest is fetched again and verified, not taken from the earlier job; apt is updated.
+        assert!(publish.contains("curl -fsSL --retry 3 -o published.json"));
+        assert!(publish.contains("verify-envelope.sh published.json"));
+        assert!(publish.contains("check-resign.py published.json signed/update-manifest.json"));
+        assert!(!publish.contains("text/input/update-manifest.json"));
+        assert!(
+            publish.find("apt-get update -qq").expect("apt update")
+                < publish.find("apt-get install").expect("apt install")
+        );
+        // The signing job checks its text against a verified published copy before the key is used.
+        let (verify, compare, signing) = (
+            sign.find("verify-envelope.sh published.json")
+                .expect("verify"),
+            sign.find("check-resign.py published.json text/resign-text.json")
+                .expect("compare"),
+            sign.find("sign-update-manifest.sh").expect("sign"),
+        );
+        assert!(
+            verify < compare && compare < signing,
+            "checks come before the key is used"
+        );
+        let script =
+            fs::read_to_string(root().join("packaging/verify-envelope.sh")).expect("script");
+        assert!(
+            script.contains("minisign -V")
+                && script.contains("Trusted comment: photosquirrel-update")
+        );
+        assert!(!script.contains("cargo"));
         // Every checkout keeps no credentials, and every action is pinned to a commit.
         assert_eq!(
             text.matches("actions/checkout@").count(),

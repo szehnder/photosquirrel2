@@ -216,13 +216,17 @@ gh workflow run rollout.yml --ref v0.6.1 -f version=0.6.1 -f action=withdraw -f 
 
 | Action | What it does | Release flags |
 |---|---|---|
-| `promote` | A dark release becomes the latest release; its schedule restarts now. `-f steps=0:10,24:100` replaces the schedule. | pre-release off, latest |
+| `promote` | A dark release becomes the latest release; its schedule restarts now. `-f steps=0:10,24:100` replaces the schedule. If the release is paused (one 0% step) and no `steps` are given, the schedule of `packaging/rollout.toml` in the tag you run from is used, never the pause; refused when that file is a pause or unusable (give `steps`, or use `complete`). | pre-release off, latest |
 | `pause` | 0% for everyone: nobody is offered it, not even by "Check for updates"; a copy that has it staged holds it. | none |
-| `resume` | The schedule restarts now (the copies reached before the pause are the first again). | none |
+| `resume` | The schedule restarts now (the copies reached before the pause are the first again): the manifest's own schedule, or, when it is paused (one 0% step) and no `steps` are given, that of `packaging/rollout.toml` in the tag you run from; refused when that is a pause or unusable (give `steps`, or use `complete`). | none |
 | `complete` | 100% now. | none |
 | `withdraw` | Never offer the version again (below). `fallback` is the last good version. | the version: pre-release; the fallback: latest |
 
-Unsure: **pause**. Bad: **withdraw**. A dry run (`-f dry_run=true`, any ref, for example `--ref main`) rehearses the
+Unsure: **pause**. Bad: **withdraw**.
+
+Do not start the Rollout workflow while a release run is publishing: the release job also replaces the
+`beta-channel` asset and is not in the Rollout concurrency group, so wait for it to finish (two runs of the Rollout
+workflow never overlap). A dry run (`-f dry_run=true`, any ref, for example `--ref main`) rehearses the
 whole workflow with a throwaway key: it never reads the update key and changes nothing.
 
 On the approval page of the `release-signing` deployment, check the inputs: the version, the action and, for
@@ -282,6 +286,11 @@ Unsure whether a release is bad: **pause** it (Rollout above) while you look. To
      daily check, even when they already downloaded it, and never offer it again, not by "Check for updates"
      either. A copy that is running the withdrawn version says so once and offers the guarded **Go back to** the
      kept previous version (refused when a catalog upgrade makes that unsafe).
+   - The fallback reaches only copies that never saw the bad version. A copy that checked while the bad version was
+     the latest release holds its newest accepted version at it (the replay floor), so it is not offered the
+     fallback, which is older, and stays where it is until a version newer than the bad one is published. The floor
+     is deliberately not lowered: that is what stops an old manifest from being replayed. Likewise, a beta user who
+     saw a beta version and switches back to stable is not offered a stable version below it.
    - Versions before staged rollouts only stop by the pre-release flag (step 1): copies that already staged the
      bad update install it at their next quit. Nothing in this runbook reaches them.
    - Nothing removes, disables or downgrades a version that is installed: versions only move forward, and an older

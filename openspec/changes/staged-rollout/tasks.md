@@ -222,3 +222,18 @@ outward-facing (tags, releases, the signing environment) and are left for the ow
   fixed or listed as follow-ups.
 - [ ] 9.4 `/opsx:archive staged-rollout` once 9.1 to 9.3 pass and every scenario maps to a passing test. Verify:
   `openspec list` no longer shows the change, and `OPENSPEC_TELEMETRY=0 openspec validate --all --strict`.
+
+## 10. Gate review fixes (2026-12-01)
+
+- [x] 10.1 H1: resume and promote of a paused manifest restart the tag's `packaging/rollout.toml` schedule (never the
+  single 0% step; refused when that is unusable), explicit `steps` win, complete is 100%. Verify:
+  `scenario_release_packaging_resuming_a_paused_release_restores_the_ramp`.
+- [x] 10.2 M1: `rollout.yml` verifies a freshly downloaded published manifest with the stock minisign
+  (`packaging/verify-envelope.sh`), runs `check-resign.py` against it in the key job before signing and in `publish`
+  before uploading, and updates apt first. Verify: `scenario_release_packaging_control_workflow_isolated`.
+- [x] 10.3 M2 (documented, floor not lowered): `scenario_app_updates_withdrawal_leaves_a_copy_that_saw_the_bad_version_where_it_is`.
+- [x] 10.4 L1 withdrawn notice says "offered" unless automatic updates are on; L2
+  `scenario_app_updates_unknown_time_does_not_read_as_a_pause`; L3 `scenario_app_updates_date_far_from_the_clock_is_ignored`;
+  L4 `eligibility_table` drives the production `decide` with written rows; L5 README; L7
+  `only_a_file_under_the_update_folder_is_discarded`; L8 documented in the runbook (the release job is not in the
+  Rollout concurrency group).

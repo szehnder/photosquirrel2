@@ -234,6 +234,7 @@ fn main() -> Result<()> {
                 action,
                 now: now.unwrap_or_else(update_manifest::now_rfc3339),
                 steps: steps.as_deref().map(rollout::parse_steps).transpose()?,
+                tag_steps: None,
                 withdraw,
             },
         ),

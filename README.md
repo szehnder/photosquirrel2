@@ -97,7 +97,8 @@ updates), whether to keep itself up to date. **Nothing is sent before you answer
   downloads one small file, `update-manifest.json`, from this project's GitHub Releases. The request carries no
   identifier, no version, no cookie and nothing about your photos or catalog: GitHub sees an IP address and a
   download, the same as opening the release page in a browser. On the **beta** channel (below) a check is two
-  requests of that kind, to two fixed addresses on the same site; they carry the same nothing.
+  requests of that kind, to two fixed addresses on the same site; they carry the same nothing. The second one asks
+  for the beta manifest, so GitHub can see that your IP address asks for it, and nothing more.
 - **Releases arrive gradually.** A new release is offered to a few installations first and to everyone within
   about five days, so that a fault reaches few copies and the project can pause it. Which group a copy is in is
   decided on your computer from a random number that never leaves it; it is not sent and nothing about you is

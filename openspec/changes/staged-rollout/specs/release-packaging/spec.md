@@ -42,6 +42,13 @@ Re-signing SHALL first verify the published manifest against the repository's pu
 - **WHEN** the manifest given for re-signing does not verify, or the re-signed manifest given to the check differs from the published one in a package's SHA-256, or has the same revision
 - **THEN** re-signing or the check fails naming the reason, and nothing is uploaded
 
+### Requirement: Resuming a paused release restores a ramp
+Resuming or promoting a paused manifest SHALL restart the schedule given, or else that of the tag's `packaging/rollout.toml`, and SHALL refuse when neither is a usable schedule, so that a pause is never re-signed as a resume.
+
+#### Scenario: Resuming a paused release restores the ramp
+- **WHEN** a manifest that was paused (one 0% step) is re-signed for resume or promote with no schedule given, with explicit steps, or for complete, and the tag's file holds a 5%, 25%, 100% schedule or none
+- **THEN** resume and promote restart that schedule now, explicit steps win, complete is a single 100% step, and with no usable schedule the re-signing is refused naming the paused manifest
+
 ### Requirement: Rollout status command
 `cargo xtask rollout-status` SHALL print, for a release, its revision, its rollout with the percentage in force, and GitHub's public download counts of its manifest and of each package. It SHALL use no data from installations.
 

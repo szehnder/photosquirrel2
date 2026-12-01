@@ -333,7 +333,10 @@ pub fn resign(
 ) -> Result<()> {
     let keys = rollout::public_keys(root)?;
     let envelope = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let m = rollout::resign(&envelope, &keys, options)?;
+    // The tag's schedule is what a paused release resumes with (H1); a missing or invalid file only matters then.
+    let mut options = options.clone();
+    options.tag_steps = rollout::load(root).ok().map(|c| c.steps);
+    let m = rollout::resign(&envelope, &keys, &options)?;
     fs::write(out, text(&m)?)?;
     eprintln!(
         "wrote the manifest text {} for {}: revision {} ({:?}), to be signed",
@@ -508,6 +511,7 @@ mod tests {
             action,
             now: now.into(),
             steps: None,
+            tag_steps: None,
             withdraw: (action == rollout::Action::Withdraw).then(|| "0.4.1".to_owned()),
         };
         let m = rollout::resign(envelope.as_bytes(), &keys, &opts).unwrap();
@@ -573,6 +577,7 @@ mod tests {
             action: Promote,
             now: now.into(),
             steps: Some(rollout::parse_steps("0:10,24:100").unwrap()),
+            tag_steps: None,
             withdraw: None,
         };
         let m = rollout::resign(envelope.as_bytes(), &keys, &opts).unwrap();
@@ -616,6 +621,7 @@ mod tests {
             action,
             now: "2027-03-01T08:00:00Z".into(),
             steps: None,
+            tag_steps: None,
             withdraw: None,
         };
         // A manifest that does not verify is not re-signed: another key, or an edit after signing.
@@ -650,6 +656,20 @@ mod tests {
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        // ...also when what is checked is the manifest text the signing job has before it signs (M1).
+        let out = check_resign(&envelope, &text(&good).unwrap());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut changed = good.clone();
+        changed.notes = "changed".into();
+        assert!(
+            !check_resign(&envelope, &text(&changed).unwrap())
+                .status
+                .success()
         );
         // ...and a package's SHA-256 that differs, the same revision, a lower one, or another version do not.
         let mut tampered = good.clone();
@@ -697,6 +717,83 @@ mod tests {
         // An envelope that is not format 1 is refused too.
         let format2 = good_env.replace("\"format\": 1", "\"format\": 2");
         assert!(!check_resign(&envelope, &format2).status.success());
+    }
+
+    /// H1 (gate review): resuming or promoting a paused release must not re-sign the pause.
+    #[test]
+    fn scenario_release_packaging_resuming_a_paused_release_restores_the_ramp() {
+        use rollout::Action::*;
+        let tmp = tempfile::tempdir().unwrap();
+        fake_packages(tmp.path(), "0.4.0");
+        let ramp = rollout::parse("publish = \"stable\"\nsteps = [[0, 5], [48, 25], [120, 100]]\n")
+            .unwrap();
+        let m = manifest(
+            tmp.path(),
+            "0.4.0",
+            "What's new.".into(),
+            now_rfc3339(),
+            &ramp,
+        )
+        .unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let keys = vec![kp.pk.to_base64()];
+        let published = sign(&m, &kp.sk).unwrap();
+        let opts = |action, steps: Option<&str>, tag: Option<&str>| rollout::ResignOptions {
+            action,
+            now: "2027-03-01T08:00:00Z".into(),
+            steps: steps.map(|s| rollout::parse_steps(s).unwrap()),
+            tag_steps: tag.map(|s| rollout::parse_steps(s).unwrap()),
+            withdraw: None,
+        };
+        let steps = |m: &Manifest| -> Vec<(u32, u8)> {
+            m.rollout
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .map(|s| (s.after_hours, s.percent))
+                .collect()
+        };
+        // Pause it, and sign the paused manifest as the workflow would have.
+        let paused =
+            rollout::resign(published.as_bytes(), &keys, &opts(Pause, None, None)).unwrap();
+        assert_eq!(steps(&paused), [(0, 0)]);
+        let paused_env = sign(&paused, &kp.sk).unwrap();
+        let tag = Some("0:5,48:25,120:100");
+        // Resume and promote restore the tag's ramp, restarted now, instead of the single 0% step.
+        for action in [Resume, Promote] {
+            let r =
+                rollout::resign(paused_env.as_bytes(), &keys, &opts(action, None, tag)).unwrap();
+            assert_eq!(steps(&r), [(0, 5), (48, 25), (120, 100)], "{action:?}");
+            assert_eq!(r.rollout.as_ref().unwrap().start, "2027-03-01T08:00:00Z");
+            assert_eq!(r.revision, paused.revision + 1);
+        }
+        // Explicit steps win.
+        let r = rollout::resign(
+            paused_env.as_bytes(),
+            &keys,
+            &opts(Resume, Some("0:10,24:100"), tag),
+        )
+        .unwrap();
+        assert_eq!(steps(&r), [(0, 10), (24, 100)]);
+        // Complete after a pause is 100% now.
+        let r = rollout::resign(paused_env.as_bytes(), &keys, &opts(Complete, None, tag)).unwrap();
+        assert_eq!(steps(&r), [(0, 100)]);
+        // A manifest that is not paused keeps its own schedule when no steps are given.
+        let r = rollout::resign(
+            published.as_bytes(),
+            &keys,
+            &opts(Resume, None, Some("0:50,24:100")),
+        )
+        .unwrap();
+        assert_eq!(steps(&r), [(0, 5), (48, 25), (120, 100)]);
+        // Paused, and the tag's schedule is missing or is itself a pause: refused, never a re-signed pause.
+        for bad in [None, Some("0:0")] {
+            let e = rollout::resign(paused_env.as_bytes(), &keys, &opts(Resume, None, bad))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("paused") && e.contains("--steps"), "{e}");
+        }
     }
 
     #[test]

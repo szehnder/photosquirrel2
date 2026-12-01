@@ -2,7 +2,7 @@
 """Check that a re-signed update manifest differs from the published one only where a rollout control may
 change it (ADR-0131), before the job that has write permission replaces the release asset.
 
-    packaging/check-resign.py <published update-manifest.json> <re-signed update-manifest.json>
+    packaging/check-resign.py <published update-manifest.json> <re-signed update-manifest.json or its text>
 
 The signature itself is checked beside this with the stock `minisign` (the publishing job compiles nothing).
 This script compares the two manifests' text:
@@ -21,13 +21,17 @@ import sys
 CHANGEABLE = ("rollout", "revision", "withdrawn")
 
 
-def load(path):
+def load(path, text_ok=False):
+    """The manifest of an envelope; with text_ok, also a file holding the manifest text itself (what the signing
+    job signs, before there is a signature)."""
     with open(path, encoding="utf-8") as f:
-        envelope = json.load(f)
-    if envelope.get("format") != 1:
-        raise SystemExit(f"{path}: the envelope format is {envelope.get('format')!r}, not 1")
+        doc = json.load(f)
+    if text_ok and "product" in doc and "manifest" not in doc:
+        return doc
+    if doc.get("format") != 1:
+        raise SystemExit(f"{path}: the envelope format is {doc.get('format')!r}, not 1")
     try:
-        return json.loads(envelope["manifest"])
+        return json.loads(doc["manifest"])
     except (KeyError, TypeError, ValueError) as e:
         raise SystemExit(f"{path}: the envelope holds no readable manifest ({e})")
 
@@ -35,7 +39,7 @@ def load(path):
 def main(argv):
     if len(argv) != 3:
         raise SystemExit(__doc__)
-    old, new = load(argv[1]), load(argv[2])
+    old, new = load(argv[1]), load(argv[2], text_ok=True)
     if old.get("version") != new.get("version"):
         raise SystemExit(f"the version changed: {old.get('version')} -> {new.get('version')}")
     for key in sorted((set(old) | set(new)) - set(CHANGEABLE)):
