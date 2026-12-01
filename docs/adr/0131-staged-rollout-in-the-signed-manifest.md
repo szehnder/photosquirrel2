@@ -1,7 +1,7 @@
 # 0131. A release is rolled out in steps by fields of the signed manifest, with no server
 
-- Status: proposed
-- Date: 2026-11-10
+- Status: accepted
+- Date: 2026-11-10 (accepted 2026-12-01, when the change `staged-rollout` was built)
 - Deciders: maintainers
 
 ## Context
@@ -42,9 +42,12 @@ this ADR accept the same file and ignore the fields.
 - **Channels.** `updates.channel` is `stable` or `beta`. Beta also fetches a second fixed address, the single asset
   of a rolling pre-release `beta-channel` on the same repository, and uses the newer of the two manifests. Beta
   accepts versions with a pre-release part. A dark deploy is a GitHub pre-release whose manifest is copied there.
-- **Control.** A `workflow_dispatch` workflow, run from a `v*` tag, re-signs in `release-signing` with read-only
-  permission; a second job without the key checks that only `rollout`, `revision` and `withdrawn` changed, then
-  replaces the asset. The environment's rules do not change.
+- **Control.** A `workflow_dispatch` workflow, run from a `v*` tag. A job without secrets writes the new manifest
+  text; the job in `release-signing` signs it with read-only permission and compiles nothing (ADR-0132); a third
+  job without the key checks that only `rollout`, `revision` and `withdrawn` changed, then replaces the asset. The
+  environment's rules do not change.
+- **Publication.** `packaging/rollout.toml` holds the schedule, `urgent`, the withdrawn versions and `publish`
+  (`stable` by default, `beta` for a dark deploy). A suffix other than `-rc.N` is always a pre-release, as before.
 
 This amends ADR-0125 in one sentence: "Pre-releases are offered only to pre-release installs" becomes "or to
 installations on the beta channel". It amends ADR-0124 in one: a beta installation's check is two requests to two

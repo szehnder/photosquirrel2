@@ -1,28 +1,24 @@
 # Tasks
 
-**Draft.** Not on the roadmap yet. "R" is the first version that ships this change. It takes **ADR-0131** (staged
-rollout in the signed manifest; proposed). One new settings key with a default: **no settings-file version bump,
-no catalog migration**. Tests never touch real install folders or GitHub: manifests are signed with the test key
-and served by the `ps-update` loopback test server, workflows are checked as text, and GitHub release data is a
-recorded fixture. Scenario tests are named `scenario_<capability>_<snake_slug>`.
+Re-based on `main` (0.6.0) on 2026-12-01. "R" is the first version that ships this change. It takes **ADR-0131**
+(staged rollout in the signed manifest; accepted). One new settings key with a default: **no settings-file version
+bump, no catalog migration**. Tests never touch real install folders or GitHub: manifests are signed with the test
+key and served by the `ps-update` loopback test server, workflows are checked as text, and GitHub release data is a
+recorded fixture. Scenario tests are named `scenario_<capability>_<snake_slug>`. The eight owner decisions are taken
+as the draft proposed (design.md, "Decisions taken", marked "owner may overturn"). Tasks marked **Owner** are
+outward-facing (tags, releases, the signing environment) and are left for the owner, with their commands.
 
 ## 1. Decisions and re-basing
 
-- [ ] 1.1 Owner: answer the eight "Open decisions for the owner" in design.md (schedule, `publish` default, bucket
-  per version, pause blocks manual checks, tag ref or `main` for the control workflow, the withdrawn notice, two
-  beta requests, one ADR or two). Then set ADR-0131 to `accepted` and add its row to `docs/adr/README.md`. Verify:
-  `docs/adr/0131-staged-rollout-in-the-signed-manifest.md` reads `Status: accepted`, the index lists it, and
-  design.md records each answer.
-- [ ] 1.2 Re-base this change on what exists when work starts. Re-read `crates/ps-update/src/{manifest,version,
-  check,state,transport,build}.rs`, `xtask/src/update_manifest.rs` and `.github/workflows/release.yml`, and correct
-  design.md where they differ from its Context. If `openspec/specs/app-updates/` exists by then, turn the deltas
-  that change an archived requirement into `## MODIFIED Requirements` with the full requirement text: "Only newer
-  versions" (beta accepts a pre-release part), "Nothing about the user is sent" (a beta check is two requests) and,
-  in `release-packaging`, "Release runbook". Verify: `OPENSPEC_TELEMETRY=0 openspec validate staged-rollout
-  --strict`.
-- [ ] 1.3 Confirm two GitHub facts with one live request each, and record them in design.md D3 and D10: the first
-  response to `releases/latest/download/<asset>` still carries `Date`, and a download through that address raises
-  the asset's `download_count`. Verify: the dated findings are in design.md.
+- [x] 1.1 Decisions taken (design.md "Decisions taken"); ADR-0131 reads `Status: accepted` and the index lists it.
+  Verify: `docs/adr/0131-staged-rollout-in-the-signed-manifest.md`, `docs/adr/README.md`.
+- [x] 1.2 Re-based on `main` (2026-12-01): `auto-updates` is archived, so `app-updates` gets MODIFIED deltas for
+  "Only newer versions" and "Nothing about the user is sent"; ADR-0132 changes the signing jobs (design D8); a
+  release candidate is a normal release (design Context). Verify: `OPENSPEC_TELEMETRY=0 openspec validate
+  staged-rollout --strict`.
+- [x] 1.3 Two GitHub facts, each with one live request, recorded in design.md D3 and D10: the first response still
+  carries `Date`; a download's effect on `download_count` could not be seen within minutes (counts lag). Verify:
+  the dated findings are in design.md.
 
 ## 2. `ps-update`: manifest fields, bucket and eligibility
 
@@ -97,21 +93,22 @@ recorded fixture. Scenario tests are named `scenario_<capability>_<snake_slug>`.
 ## 5. xtask and the release workflow
 
 - [ ] 5.1 `packaging/rollout.toml` (`publish`, `urgent`, `steps`, `withdrawn`), read and validated by `cargo xtask
-  update-manifest`, which writes `revision` 0 and `rollout.start` equal to `released`. For R the file says
-  `publish = "stable"` and `steps = [[0, 100]]`. Verify: `scenario_release_packaging_manifest_carries_the_schedule`,
+  update-manifest`, which writes `revision` 0 and `rollout.start` equal to `released`. The file says
+  `publish = "stable"` and `steps = [[0, 5], [48, 25], [120, 100]]` (decisions 1 and 2). Verify: `scenario_release_packaging_manifest_carries_the_schedule`,
   `scenario_release_packaging_invalid_schedule_fails_generation`.
 - [ ] 5.2 A frozen copy of the manifest type of the last release before R, in a test only. Verify:
   `scenario_release_packaging_version_without_rollout_support_accepts_the_manifest`.
-- [ ] 5.3 `cargo xtask update-manifest resign` (verify first, change only `rollout`, `revision` and `withdrawn`)
-  and `check-resign` (the comparison the publishing job makes). Verify:
+- [ ] 5.3 `cargo xtask update-manifest resign` (verify first, change only `rollout`, `revision` and `withdrawn`,
+  write the new text for `packaging/sign-update-manifest.sh`) and `packaging/check-resign.py` (the comparison the
+  publishing job makes with stock Python, since that job compiles nothing). Verify:
   `scenario_release_packaging_re_signed_manifest_keeps_the_release`,
   `scenario_release_packaging_altered_or_unsigned_manifest_refused`.
 - [ ] 5.4 `cargo xtask rollout-status [--tag <tag>]`: the release description through `gh api`, the manifest, the
   percentage in force and the counts, with the caveats of design D10 printed. Verify:
   `scenario_release_packaging_status_from_recorded_release_data`.
-- [ ] 5.5 `release.yml`, job `release`: read `publish`; for `beta` or a version with a pre-release part create a
-  pre-release and replace the `beta-channel` asset, otherwise create the latest release; fail on another value.
-  Job `update-manifest` changes only by the new fields. Verify:
+- [ ] 5.5 `release.yml`, job `release`: read `publish`; for `beta` or a version with a pre-release part other than
+  `-rc.N` create a pre-release and replace the `beta-channel` asset, otherwise create the latest release; fail on
+  another value. The manifest jobs change only by the new fields. Verify:
   `scenario_release_packaging_release_job_publishes_to_beta_or_stable`, the existing
   `scenario_release_packaging_release_workflow_covers_every_platform` and
   `scenario_release_packaging_signing_job_isolated` unchanged, and a dry run of the Release workflow green.
@@ -121,8 +118,9 @@ recorded fixture. Scenario tests are named `scenario_<capability>_<snake_slug>`.
 ## 6. The control workflow
 
 - [ ] 6.1 `.github/workflows/rollout.yml` as in design D8: `workflow_dispatch` only, the five actions, jobs
-  `resign` (environment `release-signing`, read-only), `resign-dry` (throwaway key) and `publish` (the only write
-  permission, no key, compiles nothing), one concurrency group, a refusal of any ref but a `v` tag unless
+  `resign-text` (no secret, builds xtask), `resign` (environment `release-signing`, read-only, compiles nothing,
+  `packaging/sign-update-manifest.sh`), `resign-dry` (throwaway key) and `publish` (the only write permission, no
+  key, compiles nothing), one concurrency group, a refusal of any ref but a `v` tag unless
   `dry_run`. Verify: `scenario_release_packaging_control_workflow_isolated`.
 - [ ] 6.2 A dry run from `main` for each action against a published release. Verify: five green runs whose
   artifacts verify with the throwaway key and differ from the published manifest only in the three fields; nothing

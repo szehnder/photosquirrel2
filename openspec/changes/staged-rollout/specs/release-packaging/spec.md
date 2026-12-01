@@ -18,18 +18,18 @@ A release's update manifest SHALL carry revision 0, a rollout that starts at the
 - **THEN** it verifies and reads with the same version, packages and urgent flag
 
 ### Requirement: Beta-first publication
-The release job SHALL publish a release as a GitHub pre-release and copy its manifest to the beta manifest address when `packaging/rollout.toml` says `publish = "beta"` or the version has a pre-release part. Otherwise it SHALL publish it as the latest release. The beta address SHALL be the asset `update-manifest.json` of one fixed release, `beta-channel`, that is flagged pre-release and holds nothing else.
+The release job SHALL publish a release as a GitHub pre-release and copy its manifest to the beta manifest address when `packaging/rollout.toml` says `publish = "beta"` or the version has a pre-release part that is not a release candidate. Otherwise it SHALL publish it as the latest release. The beta address SHALL be the asset `update-manifest.json` of one fixed release, `beta-channel`, that is flagged pre-release and holds nothing else.
 
 #### Scenario: Release job publishes to beta or stable
 - **WHEN** the release workflow definition is read
-- **THEN** the publishing job reads `publish` from `packaging/rollout.toml`, creates a pre-release and replaces the `beta-channel` asset for `beta` or a version with a pre-release part, creates the latest release otherwise, and fails on any other value
+- **THEN** the publishing job reads `publish` from `packaging/rollout.toml`, creates a pre-release and replaces the `beta-channel` asset for `beta` or a version with a pre-release part other than `-rc.N`, creates the latest release otherwise, and fails on any other value
 
 ### Requirement: Rollout control workflow
-A manually started workflow SHALL promote, pause, resume, complete or withdraw a published release by re-signing a manifest with a higher revision. Only a job in the protected signing environment, with read-only permission, SHALL read the update key. A separate job without the key SHALL check the result and replace the release asset. No client and no server SHALL be needed to change a rollout.
+A manually started workflow SHALL promote, pause, resume, complete or withdraw a published release by re-signing a manifest with a higher revision. Only a job in the protected signing environment, with read-only permission, that compiles nothing SHALL read the update key. A separate job without the key SHALL check the result and replace the release asset. No client and no server SHALL be needed to change a rollout.
 
 #### Scenario: Control workflow isolated
 - **WHEN** the rollout control workflow definition is read
-- **THEN** it starts only by `workflow_dispatch`, refuses a ref that is not a `v` tag, its signing job is the only one that references the update key, runs in the protected environment and has read-only permissions, its publishing job is the only one with write permission and runs only after the check, and every checkout has `persist-credentials: false` and every action a commit SHA
+- **THEN** it starts only by `workflow_dispatch`, refuses a ref that is not a `v` tag, its signing job is the only one that references the update key, runs in the protected environment, compiles nothing and has read-only permissions, its publishing job is the only one with write permission and runs only after the check, and every checkout has `persist-credentials: false` and every action a commit SHA
 
 ### Requirement: Re-signing changes only rollout fields
 Re-signing SHALL first verify the published manifest against the repository's public update keys, SHALL change only the rollout, the revision and the withdrawn list, and SHALL raise the revision by one. The check before publishing SHALL fail when anything else differs, when the signature does not verify, or when the revision has not risen.

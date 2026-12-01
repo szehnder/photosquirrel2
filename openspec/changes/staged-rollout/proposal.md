@@ -1,7 +1,9 @@
 # Proposal
 
-Draft, written 2026-11-10 while `auto-updates` (0.4.0) is being finished. It may be picked up much later, so it
-restates what it relies on. "R" below is the first version that ships this change.
+Drafted 2026-11-10 while `auto-updates` (0.4.0) was being finished; re-checked against `main` (0.6.0) and picked up
+on 2026-12-01, when the owner asked for it to be built. "R" below is the first version that ships this change. The
+owner's eight open questions were answered by the draft's own proposals and stated defaults: see "Decisions taken"
+in design.md (the owner may overturn them).
 
 ## Why
 
@@ -25,8 +27,9 @@ about the user; and the signature rules of ADR-0125 stay exactly as strong as th
 
 ## What Changes
 
-- **A rollout schedule inside the signed manifest (new ADR-0131).** The manifest gains `rollout`: a start time and
-  steps, by default 5% at release, 25% after 2 days, 100% after 5 days (`packaging/rollout.toml`). The client
+- **A rollout schedule inside the signed manifest (new ADR-0131, accepted with this change).** The manifest gains
+  `rollout`: a start time and steps, by default 5% at release, 25% after 2 days, 100% after 5 days
+  (`packaging/rollout.toml`). The client
   evaluates it, so the ramp advances with no re-signing and no server.
   - Each installation keeps a random seed in its local update state. Its bucket (0-99) for a version is computed
     from the seed and the version. A scheduled check offers the version only when the bucket is below the percentage
@@ -43,8 +46,9 @@ about the user; and the signature rules of ADR-0125 stay exactly as strong as th
   drops its offer and its staged file for such a version. A copy that already runs one is told, and offered the
   existing guarded "Go back". Nothing is ever downgraded or removed automatically.
 - **Channels and dark deploy.** A new setting, `updates.channel`: `stable` (default) or `beta`.
-  - A release can be published "dark": as a GitHub pre-release whose manifest is also copied to one fixed address,
-    the asset of a rolling `beta-channel` release. Stable copies never see it. Beta copies fetch that address as
+  - A release can be published "dark" (`publish = "beta"` in `packaging/rollout.toml`; the default is `"stable"`): as
+    a GitHub pre-release whose manifest is also copied to one fixed address, the asset of a rolling `beta-channel`
+    release. Stable copies never see it. Beta copies fetch that address as
     well, get the release at 100%, and also accept release candidates.
   - **promote** clears the pre-release flag and restarts the ramp for stable.
 - **Seeing the ramp without telemetry.** `cargo xtask rollout-status` prints a release's schedule, the percentage
@@ -73,25 +77,23 @@ can never cause an install that the existing rules would refuse.
 None.
 
 ### Modified Capabilities
-- `app-updates` (still in the unarchived `auto-updates` change, so every requirement here is ADDED): "Rollout
-  schedule", "Rollout bucket", "Gradual automatic offers", "Rollout time comes from the check", "Manual check skips
-  the ramp", "Urgent releases skip the ramp", "Paused rollout", "Manifest revision", "Withdrawn versions", "Notice
-  on a withdrawn installed version", "Update channels", "Rollout never widens trust", "Rollout shown in the update
-  status".
+- `app-updates` (archived with 0.4.0): ADDED "Rollout schedule", "Rollout bucket", "Gradual automatic offers",
+  "Rollout time comes from the check", "Manual check skips the ramp", "Urgent releases skip the ramp", "Paused
+  rollout", "Manifest revision", "Withdrawn versions", "Notice on a withdrawn installed version", "Update channels",
+  "Rollout never widens trust", "Rollout shown in the update status"; MODIFIED "Only newer versions" (beta accepts a
+  pre-release part) and "Nothing about the user is sent" (a beta check is two requests).
 - `release-packaging`: ADDED "Rollout in the signed manifest", "Beta-first publication", "Rollout control workflow",
   "Re-signing changes only rollout fields", "Rollout status command", "Rollout runbook".
 - `settings`: ADDED "Update channel setting", "Update channel choice".
 
-Once `auto-updates` is archived, three of its requirements need a MODIFIED delta here instead of relying on the
-ADDED ones (tasks 1.2): "Only newer versions" (beta accepts a pre-release part), "Nothing about the user is sent"
-(a beta check is two requests) and "Release runbook".
+The archived "Release runbook" requirement stays as it is: the rollout section is its own ADDED requirement.
 
 ## Impact
 
 - ADRs relied on: 0004 (the updater touches only its own installation), 0029 and 0124 (nothing about the user is
   sent; consent), 0125 (signed manifest, forward-only versions, key slots, the protected environment), 0126 (kept
   previous version and guarded rollback), 0127 (`ps-update`), 0030 (packaging), 0049 (settings ownership).
-- New ADR: 0131 (proposed). It amends one sentence each of ADR-0125 (who is offered a pre-release) and ADR-0124
+- New ADR: 0131 (accepted with this change). It amends one sentence each of ADR-0125 (who is offered a pre-release) and ADR-0124
   (a beta check is two requests).
 - Code:
   - `ps-update`: `manifest.rs` (`rollout`, `revision`, `withdrawn`), a new `rollout.rs` (bucket, percentage in
@@ -101,11 +103,10 @@ ADDED ones (tasks 1.2): "Only newer versions" (beta accepts a pre-release part),
     `build.rs` (`BETA_MANIFEST_URL`).
   - `ps-model` (`updates.channel`), `ps-service` (`UpdateService` passes the channel and reports rollout status),
     `ui-workspace` (channel choice, status line, withdrawn notice), `photosquirrel-cli` (`update status` fields).
-  - `xtask`: `update-manifest` reads `packaging/rollout.toml` and gains `resign` and `check-resign`; a new
-    `rollout-status`.
-- Release: `.github/workflows/release.yml` (job `release` publishes to beta or stable; job `update-manifest` is
-  unchanged apart from the new manifest fields), a new `.github/workflows/rollout.yml`, a new
-  `packaging/rollout.toml`, the one-time `beta-channel` release, `docs/releasing.md`, `README.md` (Updates section:
+  - `xtask`: `update-manifest` reads `packaging/rollout.toml` and gains `resign`; a new `rollout-status`.
+- Release: `.github/workflows/release.yml` (job `release` publishes to beta or stable; the jobs that write and sign
+  the manifest text are unchanged apart from the new manifest fields, ADR-0132), a new `.github/workflows/rollout.yml`, a new
+  `packaging/rollout.toml`, `packaging/check-resign.py`, the one-time `beta-channel` release, `docs/releasing.md`, `README.md` (Updates section:
   the channel, and that a beta check is two requests).
 - Settings: one new key with a default. No settings-file version bump and no catalog migration.
 - Budgets: none new. Bucket and schedule are a hash and a comparison per check; a beta check is one more 64 KiB

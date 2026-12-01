@@ -3,7 +3,8 @@
 ## Context
 
 See proposal.md for the motivation and the owner's constraints. "R" is the first version that ships this change.
-The state this design starts from (read on 2026-11-10, with `auto-updates` implemented but not archived):
+The state this design starts from. It was drafted on 2026-11-10 and **re-read against `main` on 2026-12-01
+(0.6.0 released; `auto-updates` archived, ADR-0132 accepted)**. What changed since the draft is marked *(2026-12-01)*:
 
 - **One signed file.** `update-manifest.json` is an envelope `{format: 1, manifest: "<exact JSON text>", signature}`
   (ADR-0125, `crates/ps-update/src/manifest.rs`). The manifest has `product`, `version`, `released` (RFC 3339),
@@ -21,10 +22,22 @@ The state this design starts from (read on 2026-11-10, with `auto-updates` imple
   `state.available` as long as it is newer than the installed version and not skipped. So after today's withdrawal
   (flag the release as pre-release), a copy that already holds the offer, or the staged file, still installs it.
 - **`urgent`** only changes how a notice reads, and `xtask update-manifest` always writes `false`.
-- **Signing.** Job `update-manifest` of `release.yml` runs in the environment `release-signing` (owner as required
-  reviewer, `v*` tags only) with `contents: read`, builds xtask and signs. Job `release` is the only one with
-  `contents: write`; it checks the manifest again with stock `minisign` and creates the release, with
-  `--prerelease` when the version has a pre-release part.
+- **Signing** *(2026-12-01, ADR-0132)*. Job `update-manifest-text` (no secret) builds xtask and writes the
+  manifest's exact text (`cargo xtask update-manifest --unsigned-out`). Job `update-manifest` runs in the
+  environment `release-signing` (owner as required reviewer, `v*` tags only) with `contents: read`, compiles
+  nothing and runs the stock `minisign` through `packaging/sign-update-manifest.sh`, which verifies the result
+  against `packaging/update-key.pub` and `update-key-next.pub` and names the trusted comment. `update-manifest-dry`
+  does the same with a throwaway key. Job `release` is the only one with `contents: write`; it checks the manifest
+  again with stock `minisign` and creates the release.
+- **Which releases are pre-releases** *(2026-12-01)*. The draft said a version with a pre-release part is published
+  with `--prerelease`. On `main` only a suffix other than `-rc.N` is: a release candidate is a normal, "latest"
+  release, so that installed candidates update to the next one (`docs/releasing.md`, "Release candidates").
+  This design keeps that rule when `publish = "stable"`.
+- **The update code today** *(2026-12-01)*. `Updater::check_at` fetches one address with `Transport::fetch` and calls
+  `judge`. There is no "manual" notion yet: `UpdateService::check_now`, `update_now` and the CLI's `update check`
+  and `update install` call `check`, and the scheduled `tick` calls `run_check`. `UpdateStatus` and `compute_status`
+  live in `ps-service/src/updates.rs`; `UpdateMode` is read through a `ModeSource`, so the channel is read the same
+  way (`ChannelSource`).
 - **State.** `state.json` in the update folder (`state.rs`), outside `settings.toml`. An unreadable file reads as
   the empty state.
 
@@ -86,7 +99,7 @@ The state this design starts from (read on 2026-11-10, with `auto-updates` imple
 **Where the schedule comes from.** A new checked-in `packaging/rollout.toml`, read by `xtask update-manifest`:
 
 ```toml
-publish = "beta"                          # or "stable" (D7)
+publish = "stable"                        # or "beta": publish dark, promote later (D7)
 urgent = false                            # true: every copy at once, and the notice says so
 steps = [[0, 5], [48, 25], [120, 100]]    # [hours after the start, percent]
 withdrawn = []                            # versions never to offer again (D6), at most 16
@@ -123,8 +136,9 @@ offered a version a few days earlier or later than before, which is harmless.
 A wrong local clock must not move a copy along the ramp. The client uses, in this order:
 
 1. **The `Date` header of the first response to the check.** That is GitHub's own 302 for
-   `releases/latest/download/update-manifest.json`. Checked on 2026-11-10 with `curl -sI` on a public repository:
-   the 302 carries `Date` and `Cache-Control: no-cache`, so it is generated per request. `Transport::fetch` returns
+   `releases/latest/download/update-manifest.json`. Checked on 2026-11-10 and again on 2026-12-01 with
+   `curl -sI` on this repository: the 302 carries `Date` (`date: Tue, 01 Dec 2026 17:36:38 GMT`) and
+   `cache-control: no-cache`, so it is generated per request. `Transport::fetch` returns
    it beside the body. On the loopback test server it is the server's `Date`, which tests set.
 2. **Without a readable date** (a proxy stripped it): elapsed time is `local now - first sighting`, where
    `state.first_seen = {version, at}` is written by the first check that verifies that version. A constant clock
@@ -275,9 +289,10 @@ every version cannot see it, because they all fetch `latest`. Promoting it clear
 beta installations ran become the stable release, with nothing rebuilt.
 
 `publish` in `packaging/rollout.toml` chooses per release: `"beta"` publishes dark, `"stable"` publishes as
-"latest" as today. A version with a pre-release part is always published dark and can never be promoted. The
-proposed default is `"beta"`: no stable installation gets a release until the owner promotes it, which can be a
-minute or a week later. That is the owner's call (Open decisions).
+"latest" as today. The checked-in default is `"stable"` (decision 2): a dark deploy is asked for by setting `"beta"`
+in the release's own commit. A version whose pre-release part is not `-rc.N` (`0.7.0-beta.1`) is always published
+dark and can never be promoted, as it is a GitHub pre-release today; a `-rc.N` follows `publish`, so with
+`"stable"` it is a normal, "latest" release as `docs/releasing.md` says *(2026-12-01)*.
 
 **How a beta installation finds a dark release.** `releases/latest/download/...` skips it, and the client cannot
 guess a tag name. Options that need no token:
@@ -337,21 +352,23 @@ the ones that had it before the pause; nobody new is added until the second step
 Every action also replaces the `beta-channel` asset when it currently holds `version` (or, for `withdraw`, the bad
 version), so beta installations see a pause or a withdrawal of a dark release.
 
-**Jobs, keeping ADR-0125's split:**
-1. `resign` runs in the environment `release-signing` with `contents: read`. It downloads the published manifest,
-   builds xtask and runs `cargo xtask update-manifest resign`. That command first verifies the input against
+**Jobs, keeping ADR-0125's split and ADR-0132's rule that the job holding the key compiles nothing** *(2026-12-01:
+the draft had the key job build xtask; ADR-0132 forbids that)*:
+1. `resign-text` holds no secret and no environment, `contents: read`. It downloads the published
+   `update-manifest.json` of `version` (`fallback` for `withdraw`) from the public release address, builds xtask
+   and runs `cargo xtask update-manifest resign`. That command first verifies the input against
    `packaging/update-key.pub` and `update-key-next.pub`, then changes only `rollout`, `revision` (+1) and
-   `withdrawn`, signs, and uploads the result as an artifact. **It cannot be made to sign new packages, notes or a
-   new version**: everything but those three fields must already carry the key's signature.
-2. `resign-dry` does the same with a throwaway key and no environment, when `dry_run` is set.
-3. `publish` has `contents: write`, no environment and no key, and compiles nothing. Like the `release` job, it
-   verifies the artifact with stock `minisign`, and a short script compares it with the published manifest: equal
-   apart from the three fields, revision higher. Then `gh release upload --clobber`, and the flags. It does not run
-   on a dry run.
-
-Signing follows whatever `update-manifest` does at implementation time. If the follow-up noted in `auto-updates`
-(sign with stock `minisign` in a job that compiles nothing) has been done by then, `resign` does the same: the edit
-is a few lines of JSON.
+   `withdrawn`, and writes the new manifest text. **It cannot be made to sign new packages, notes or a new
+   version**: everything but those three fields must already carry the key's signature.
+2. `resign` runs in the environment `release-signing` with `contents: read`, compiles nothing, installs the stock
+   `minisign` and runs `packaging/sign-update-manifest.sh --trusted ...` on that text, exactly as the release's
+   `update-manifest` job does. It reads the key and nothing else.
+3. `resign-dry` runs the same script with `--throwaway` and no environment, when `dry_run` is set (no secret is
+   referenced in it).
+4. `publish` has `contents: write`, no environment and no key, and compiles nothing. It verifies the artifact with
+   stock `minisign`, and `packaging/check-resign.py` (stock Python) compares it with the published manifest: equal
+   apart from the three fields, revision higher by exactly one, same version. Then `gh release upload --clobber`,
+   and the flags. It does not run on a dry run.
 
 **The environment rule is not changed.** `release-signing` admits only `v*` tags. The workflow is started from a
 release tag (`gh workflow run rollout.yml --ref v0.5.1 -f version=0.5.1 -f action=pause`), which satisfies the rule,
@@ -361,7 +378,7 @@ approval page shows the inputs.
 
 Alternative considered: add `main` to the environment's deployment branches, as `macos_signing` has. A workflow fix
 would then need no new tag, but any workflow on `main` could ask for the key. Rejected for now; a dry run from
-`main` rehearses the workflow without the key instead (Open decisions).
+`main` rehearses the workflow without the key instead (decision 5).
 
 ### D9. Versions before R, and the first releases
 
@@ -372,8 +389,9 @@ would then need no new tag, but any workflow on `main` could ask for the key. Re
   candidate) proves it on the real binaries.
 - The pre-release flag works for every version, because every version reads `latest`. So "dark" protects old copies
   too; only "reaching beta installations" needs R.
-- **Release R itself** cannot be ramped: its audience is all before R. Publish it dark, try it by hand, promote it.
-  There are no beta installations yet, since the channel arrives with R.
+- **Release R itself** cannot be ramped: its audience is all before R. It ships with `publish = "stable"` (decision
+  2); publish it dark with `publish = "beta"` only to try it by hand first, then promote it. There are no beta
+  installations yet, since the channel arrives with R.
 - **R+1 is the first ramped release**, and only for copies already on R. Copies still on older versions take it at
   once, so its early exposure is "5% of the copies on R, plus every older copy that checks". Leave a week or two
   between R and R+1 so that automatic updates have moved most copies to R.
@@ -398,8 +416,10 @@ How to read it:
   then 25%, then the rest.
 - Caveats, which the command prints: replacing an asset resets its count (so the manifest's count restarts at each
   control action; the command shows the asset's upload time); resumed downloads, bots and mirrors inflate counts;
-  copies before R take the release at once. Task 5.4 confirms that a download through `latest/download/...` is
-  counted on the asset.
+  copies before R take the release at once. **Checked on 2026-12-01 (task 1.3):** a `curl -L` of
+  `releases/latest/download/update-manifest.json` answered 200, but `download_count` of that asset (v0.6.0, 2) had
+  not risen 8 seconds or several minutes later. GitHub's counts lag, so a single download cannot be confirmed
+  live. The command prints the caveat; the owner confirms the rise over a day in task 8.2.
 
 This shows that a ramp is moving. It cannot show that the new version *works* on those copies. That needs reports
 from installations, which is the separate draft `update-telemetry` (opt-in, ADR-0130, proposed); nothing here depends on
@@ -432,33 +452,39 @@ reaches all of this only through `ps-service`. `ps-update` stays an I/O crate wi
 - **More than one way to stop a release** (pause, withdraw, the flag by hand). The runbook leads with one table:
   unsure, pause; bad, withdraw.
 - **`manual_choice` lets a user leave the ramp.** Intended; it is their copy, and the release is signed.
-- **`update-manifest` still builds xtask beside the key** (the `auto-updates` follow-up). `resign` adds a second
-  use of the key with the same exposure, not a wider one.
+- **The key is read by a second workflow.** `rollout.yml`'s `resign` job reads it exactly as `update-manifest`
+  does: the same script, no compilation, the owner's approval, `v*` tags. A bug in `rollout.yml` (text-checked,
+  rehearsed by a dry run) is the new surface.
 
 ## Migration Plan
 
 - No settings-file version bump, no catalog migration. `state.json` gains defaulted fields.
-- Order: the client and xtask parts ship in R with `publish = "stable"` and a single 100% step, so R behaves like
-  today. The owner creates `beta-channel` and rehearses the control workflow on a release candidate. R+1 turns on
-  the 5/25/100 schedule and, if the owner agrees, `publish = "beta"`.
+- Order: the client and xtask parts ship in R with `publish = "stable"` (decision 2) and the default 5/25/100
+  schedule (decision 1). R's own audience is every version before R, which ignores the schedule, so R behaves like
+  today. The owner creates `beta-channel` and rehearses the control workflow (tasks 6.3, 8.x). R+1 is the first
+  release the schedule governs; set `publish = "beta"` in its commit for a dark deploy.
 - Undoing the change: set `steps = [[0, 100]]` and `publish = "stable"`. Every release then reaches everyone at
   once, as before; the client code stays inert.
 
-## Open decisions for the owner
+## Decisions taken
 
-1. **The schedule**: 5% / 25% / 100% at 0 / 48 / 120 hours, or a larger first step while there are few users.
-2. **`publish = "beta"` as the default**: every release is dark until promoted, at the cost of one workflow run and
-   one approval per release. Or `"stable"`, with dark deploys only on request.
-3. **Bucket per version** (proposed) or one fixed bucket per installation (the brief).
-4. **A pause also blocks manual checks** (proposed), so "Check for updates" cannot fetch a release the owner
-   stopped.
-5. **The control workflow runs from a `v*` tag** (proposed, environment rules unchanged), or `main` is added to
-   `release-signing`.
-6. **The notice on a withdrawn installed version**: in this change (proposed), or left out to keep it smaller.
-7. **A beta check is two requests**, which the README must say. Or one request and a pointer that must never go
-   stale.
-8. **One ADR (0131) for rollout, revision, withdrawal and channels**, or the channel and `beta-channel` pointer
-   split into their own.
+The owner asked for this change to be built and could not be asked the eight questions of the draft. Each is
+answered by the draft's own "proposed" choice, and the two without one by the stated default. **The owner may
+overturn any of them**; each is reversible by an edit of `packaging/rollout.toml` or a small code change.
+
+1. **Schedule: 5% at release, 25% after 48 h, 100% after 120 h** (`packaging/rollout.toml`). Owner-stated default;
+   raise the first step while the user base is small.
+2. **`publish = "stable"` by default** (dark deploys only on request). Owner-stated: a smaller, lower-friction
+   default, with no extra workflow run and approval per release. A dark deploy is one line in the release commit.
+3. **Bucket per version.** Spreads both the risk and the wait over all copies for one hash of cost.
+4. **A pause also blocks manual checks.** A release the owner stopped must not be fetchable by a click.
+5. **The control workflow runs from a `v*` tag.** Leaves the `release-signing` rules as they are; `main` is not
+   added. A dry run from `main` rehearses the workflow without the key.
+6. **The withdrawn-installed-version notice is in this change.** Without it the user is told nothing when a bad
+   version they run is withdrawn, and the guarded "Go back" is the safe remedy that already exists.
+7. **A beta check is two requests, and the README says so.** A single pointer that can go stale would freeze every
+   beta copy silently; two fixed addresses cannot.
+8. **One ADR (0131)** for rollout, revision, withdrawal and channels: they are one mechanism, accepted together.
 
 ## Verification
 

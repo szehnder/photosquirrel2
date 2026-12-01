@@ -1,5 +1,25 @@
 # Spec Delta
 
+## MODIFIED Requirements
+
+### Requirement: Nothing about the user is sent
+An update check SHALL be one HTTPS GET of a fixed manifest address with no query string, no cookie, no identifier, and no information about the installation, the catalog or the photos; a check on the beta channel SHALL be two such GETs, of two fixed addresses. The user agent SHALL be the product name alone, without a version. A download SHALL send the same headers plus a byte range when resuming.
+
+#### Scenario: Check request carries no identifiers
+- **WHEN** a check is made against a recording test server
+- **THEN** the request has no query string and no cookie, its user agent is exactly `PhotoSquirrel`, and no request header contains the version, the host name, the user name or a path
+
+### Requirement: Only newer versions
+The application SHALL offer only a manifest whose version is newer than the installed version and not older than the newest version it has previously accepted, comparing versions by semantic-versioning precedence. A version that has a pre-release part SHALL be offered only when the installed version also has one or the installation is on the beta channel.
+
+#### Scenario: Older or replayed manifest ignored
+- **WHEN** version 0.4.2 is installed, 0.4.3 was accepted earlier, and a validly signed manifest for 0.4.1 or 0.4.2 is served
+- **THEN** no update is offered and the status reads "up to date"
+
+#### Scenario: Stable install ignores a release candidate
+- **WHEN** 0.4.0 is installed and a validly signed manifest for 0.5.0-rc.1 is served
+- **THEN** no update is offered
+
 ## ADDED Requirements
 
 ### Requirement: Rollout schedule
