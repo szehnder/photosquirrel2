@@ -493,6 +493,39 @@ impl UpdateMode {
     }
 }
 
+/// Which releases an installation is offered (ADR-0131, spec `app-updates` "Update channels").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Releases as they reach everyone, on the rollout schedule.
+    #[default]
+    Stable,
+    /// Early versions: dark deploys and release candidates, at once.
+    Beta,
+}
+
+impl UpdateChannel {
+    pub const CHOICES: [UpdateChannel; 2] = [UpdateChannel::Stable, UpdateChannel::Beta];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Beta => "beta",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "Stable",
+            UpdateChannel::Beta => "Beta",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::CHOICES.into_iter().find(|c| c.id() == id)
+    }
+}
+
 /// `[updates]`. The mode is read leniently: an unknown value fails validation for that key alone and behaves as
 /// undecided, so one bad value does not send the whole file to corrupt-file recovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -500,9 +533,14 @@ pub struct Updates {
     pub mode: UpdateMode,
     /// How often the one-time update banner was closed without an answer (after 3, the mode becomes off).
     pub prompt_dismissals: u32,
+    /// The update channel; stable unless the user chose beta. Not a mode: changing it never causes a check.
+    pub channel: UpdateChannel,
     /// The unknown mode the file named, if any (never written back).
     #[serde(skip)]
     pub invalid_mode: Option<String>,
+    /// The unknown channel the file named, if any (never written back).
+    #[serde(skip)]
+    pub invalid_channel: Option<String>,
 }
 
 impl Updates {
@@ -510,6 +548,12 @@ impl Updates {
     pub fn set_mode(&mut self, mode: UpdateMode) {
         self.mode = mode;
         self.invalid_mode = None;
+    }
+
+    /// Choose a channel; an unknown channel read from the file is forgotten.
+    pub fn set_channel(&mut self, channel: UpdateChannel) {
+        self.channel = channel;
+        self.invalid_channel = None;
     }
 }
 
@@ -520,8 +564,18 @@ impl<'de> Deserialize<'de> for Updates {
         struct Raw {
             mode: Option<String>,
             prompt_dismissals: u32,
+            channel: Option<String>,
         }
         let raw = Raw::deserialize(d)?;
+        let (channel, invalid_channel) = match raw
+            .channel
+            .as_deref()
+            .map(|c| (c, UpdateChannel::from_id(c)))
+        {
+            None => (UpdateChannel::Stable, None),
+            Some((_, Some(channel))) => (channel, None),
+            Some((other, None)) => (UpdateChannel::Stable, Some(other.to_owned())),
+        };
         let (mode, invalid_mode) = match raw.mode.as_deref().map(|m| (m, UpdateMode::from_id(m))) {
             None => (UpdateMode::Undecided, None),
             Some((_, Some(mode))) => (mode, None),
@@ -530,7 +584,9 @@ impl<'de> Deserialize<'de> for Updates {
         Ok(Self {
             mode,
             prompt_dismissals: raw.prompt_dismissals,
+            channel,
             invalid_mode,
+            invalid_channel,
         })
     }
 }
@@ -727,6 +783,12 @@ impl Settings {
             err(
                 "updates.mode",
                 format!("Unknown update mode {mode:?}: use automatic, notify or off."),
+            );
+        }
+        if let Some(channel) = &self.updates.invalid_channel {
+            err(
+                "updates.channel",
+                format!("Unknown update channel {channel:?}: use stable or beta."),
             );
         }
         if self.ai.requests_per_minute == Some(0) {

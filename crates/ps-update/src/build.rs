@@ -14,6 +14,10 @@ pub const PRODUCT: &str = "PhotoSquirrel";
 pub const MANIFEST_URL: &str =
     "https://github.com/szehnder/photosquirrel2/releases/latest/download/update-manifest.json";
 
+/// The beta channel's fixed manifest address: the one asset of the rolling pre-release `beta-channel` (ADR-0131).
+/// Beta installations fetch it besides [`MANIFEST_URL`]; stable ones never do.
+pub const BETA_MANIFEST_URL: &str = "https://github.com/szehnder/photosquirrel2/releases/download/beta-channel/update-manifest.json";
+
 /// Every package a manifest lists is downloaded from under this prefix, followed by `v<version>/<name>`.
 pub const DOWNLOAD_PREFIX: &str = "https://github.com/szehnder/photosquirrel2/releases/download/";
 

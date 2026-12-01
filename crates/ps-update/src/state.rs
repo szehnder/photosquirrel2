@@ -47,7 +47,44 @@ pub struct UpdateState {
     pub last_failure: Option<Failure>,
     /// In notify mode, the user chose to install the available version at the next quit.
     pub install_on_quit: bool,
+    /// 128 random bits, drawn once, from which the rollout bucket of a version is computed (ADR-0131). Never sent,
+    /// logged or shown.
+    pub rollout_seed: Option<String>,
+    /// The revision of the manifest accepted for `highest_accepted`: a lower one of the same version is a replay.
+    pub accepted_revision: u64,
+    /// The newest version this installation saw and when, for rollout time without a response date.
+    pub first_seen: Option<FirstSeen>,
+    /// A version a manual check offered: later scheduled checks keep offering it.
+    pub manual_choice: Option<String>,
+    /// A version whose rollout is paused while an offer of it exists: nothing downloads or installs.
+    pub held: Option<String>,
+    /// Versions the publisher withdrew, newest first, at most [`MAX_WITHDRAWN`].
+    pub withdrawn: Vec<String>,
+    /// Withdrawn installed versions whose notice was shown and dismissed.
+    pub withdrawn_noticed: Vec<String>,
+    /// Why the beta address could not be read at the last beta check, if it could not.
+    pub beta_failure: Option<String>,
+    /// A newer version this installation is not offered (yet), from the last check.
+    pub rollout_note: Option<RolloutNote>,
 }
+
+/// The first sighting of a version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstSeen {
+    pub version: String,
+    pub at: i64,
+}
+
+/// A newer version the last check found but did not offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutNote {
+    pub version: String,
+    /// Paused by the publisher; otherwise it is rolling out.
+    pub paused: bool,
+}
+
+/// The most withdrawn versions remembered.
+pub const MAX_WITHDRAWN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
@@ -163,6 +200,79 @@ impl UpdateState {
         {
             self.ready = None;
             self.install_on_quit = false;
+            changed = true;
+        }
+        for field in [&mut self.manual_choice, &mut self.held] {
+            if field
+                .as_ref()
+                .is_some_and(|v| !crate::version::newer(v, installed))
+            {
+                *field = None;
+                changed = true;
+            }
+        }
+        if self
+            .rollout_note
+            .as_ref()
+            .is_some_and(|n| !crate::version::newer(&n.version, installed))
+        {
+            self.rollout_note = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn is_withdrawn(&self, version: &str) -> bool {
+        self.withdrawn.iter().any(|v| v == version)
+    }
+
+    /// Remember withdrawn versions (newest first, at most [`MAX_WITHDRAWN`]). Returns whether the list changed.
+    pub fn add_withdrawn(&mut self, versions: &[String]) -> bool {
+        let before = self.withdrawn.clone();
+        for v in versions.iter().rev() {
+            if !self.is_withdrawn(v) {
+                self.withdrawn.insert(0, v.clone());
+            }
+        }
+        self.withdrawn.truncate(MAX_WITHDRAWN);
+        before != self.withdrawn
+    }
+
+    /// Drop everything that would offer or install a withdrawn version: the offer, the staged payload (and its
+    /// file in the update folder), the hold, a manual choice and "install on quit". Nothing installed is touched.
+    /// Returns whether anything changed.
+    pub fn drop_withdrawn(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .available
+            .as_ref()
+            .is_some_and(|a| self.withdrawn.contains(&a.version))
+        {
+            self.available = None;
+            changed = true;
+        }
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|r| self.withdrawn.contains(&r.version))
+            && let Some(r) = self.ready.take()
+        {
+            crate::download::discard_staged(&r.file);
+            self.install_on_quit = false;
+            changed = true;
+        }
+        for field in [&mut self.held, &mut self.manual_choice] {
+            if field.as_ref().is_some_and(|v| self.withdrawn.contains(v)) {
+                *field = None;
+                changed = true;
+            }
+        }
+        if self
+            .rollout_note
+            .as_ref()
+            .is_some_and(|n| self.withdrawn.contains(&n.version))
+        {
+            self.rollout_note = None;
             changed = true;
         }
         changed

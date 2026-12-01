@@ -6472,6 +6472,7 @@ name = "ps-update"
 version = "0.6.0"
 dependencies = [
  "directories",
+ "getrandom 0.3.4",
  "log",
  "minisign",
  "minisign-verify",
@@ -10273,6 +10274,7 @@ dependencies = [
  "minisign-verify",
  "proc-macro2",
  "ps-update",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

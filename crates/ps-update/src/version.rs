@@ -11,9 +11,21 @@ pub fn offered(
     highest_accepted: Option<&Version>,
     skipped: &[Version],
 ) -> bool {
+    offered_on(installed, candidate, highest_accepted, skipped, false)
+}
+
+/// [`offered`] for an installation on the beta channel when `beta` is set: a pre-release part is then offered to
+/// any installation. Nothing else is relaxed (ADR-0131).
+pub fn offered_on(
+    installed: &Version,
+    candidate: &Version,
+    highest_accepted: Option<&Version>,
+    skipped: &[Version],
+    beta: bool,
+) -> bool {
     candidate > installed
         && highest_accepted.is_none_or(|h| candidate >= h)
-        && (candidate.pre.is_empty() || !installed.pre.is_empty())
+        && (candidate.pre.is_empty() || !installed.pre.is_empty() || beta)
         && !skipped.contains(candidate)
 }
 
@@ -62,6 +74,29 @@ mod tests {
         assert!(!offered(&v("0.4.0"), &v("0.5.0-rc.1"), None, &[]));
         assert!(offered(&v("0.4.0-rc.1"), &v("0.4.0-rc.2"), None, &[]));
         assert!(offered(&v("0.4.0-rc.2"), &v("0.4.0"), None, &[]));
+    }
+
+    #[test]
+    fn beta_relaxes_only_the_pre_release_rule() {
+        // Only the pre-release rule is relaxed; newer-than-installed and the replay floor still hold.
+        assert!(offered_on(&v("0.5.0"), &v("0.6.0-rc.1"), None, &[], true));
+        assert!(!offered_on(&v("0.5.0"), &v("0.6.0-rc.1"), None, &[], false));
+        assert!(!offered_on(&v("0.5.0"), &v("0.4.0-rc.1"), None, &[], true));
+        assert!(!offered_on(&v("0.5.0"), &v("0.5.0"), None, &[], true));
+        assert!(!offered_on(
+            &v("0.5.0"),
+            &v("0.5.1-rc.1"),
+            Some(&v("0.5.1")),
+            &[],
+            true
+        ));
+        assert!(!offered_on(
+            &v("0.5.0"),
+            &v("0.6.0-rc.1"),
+            None,
+            &[v("0.6.0-rc.1")],
+            true
+        ));
     }
 
     #[test]

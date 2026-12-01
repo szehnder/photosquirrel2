@@ -16,6 +16,7 @@ pub mod install;
 pub mod keys;
 pub mod kind;
 pub mod manifest;
+pub mod rollout;
 pub mod state;
 pub mod transport;
 pub mod version;

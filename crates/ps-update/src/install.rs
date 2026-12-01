@@ -124,7 +124,22 @@ pub fn plan_install(
     let state = UpdateState::load(dir);
     let ready = state
         .ready
+        .clone()
         .ok_or_else(|| UpdateError::Failed("no update is ready to install".into()))?;
+    // A version the publisher paused or withdrew is not installed, whatever staged it (ADR-0131). The staged
+    // file stays, so a resumed rollout needs no second download.
+    if state.held.as_deref() == Some(ready.version.as_str()) {
+        return Err(UpdateError::Failed(format!(
+            "PhotoSquirrel {} is paused by its publisher",
+            ready.version
+        )));
+    }
+    if state.is_withdrawn(&ready.version) {
+        return Err(UpdateError::Failed(format!(
+            "PhotoSquirrel {} was withdrawn by its publisher",
+            ready.version
+        )));
+    }
     // Versions only move forward: never this version over itself, or an older one.
     let newer = semver::Version::parse(current)
         .is_ok_and(|installed| crate::version::newer(&ready.version, &installed));

@@ -28,7 +28,8 @@ pub struct Envelope {
     pub signature: String,
 }
 
-/// What a release offers. Unknown fields are ignored, so later fields (a channel, a rollout) need no new format.
+/// What a release offers. Unknown fields are ignored, so later fields need no new format: a version that does not
+/// know `rollout`, `revision` or `withdrawn` reads the same file and offers the release at once (ADR-0131).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub product: String,
@@ -37,12 +38,82 @@ pub struct Manifest {
     pub released: String,
     #[serde(default)]
     pub urgent: bool,
+    /// Counts up each time the owner re-signs this version's manifest to change its rollout (ADR-0131). 0 when
+    /// absent, and left out of the text then.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u64,
+    /// The staged rollout; absent means every installation at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<Rollout>,
+    /// Versions never to offer again, whatever this manifest's own version is (ADR-0131).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<String>,
     /// Short release notes (Markdown), at most [`MAX_NOTES_CHARS`].
     #[serde(default)]
     pub notes: String,
     pub notes_url: String,
     /// `platform` (e.g. `linux-x86_64`) -> package kind (e.g. `appimage`) -> package.
     pub packages: BTreeMap<String, BTreeMap<String, Package>>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A rollout schedule: from `start`, each step's percentage is in force `after_hours` later (ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rollout {
+    /// RFC 3339 in the `...Z` form.
+    pub start: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub after_hours: u32,
+    pub percent: u8,
+}
+
+/// The most steps a rollout has.
+pub const MAX_STEPS: usize = 8;
+/// The longest a rollout step may be after the start: a year.
+pub const MAX_AFTER_HOURS: u32 = 8_760;
+/// The most withdrawn versions one manifest lists.
+pub const MAX_WITHDRAWN: usize = 32;
+
+impl Rollout {
+    /// The rules of a schedule: a schedule the client cannot evaluate must not be guessed at.
+    pub fn check(&self) -> Result<(), String> {
+        if self.start_secs().is_none() {
+            return Err(format!("the rollout start {:?} is not a time", self.start));
+        }
+        if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
+            return Err(format!(
+                "a rollout has 1 to {MAX_STEPS} steps, not {}",
+                self.steps.len()
+            ));
+        }
+        if self.steps[0].after_hours != 0 {
+            return Err("the first rollout step must be at hour 0".into());
+        }
+        for pair in self.steps.windows(2) {
+            if pair[1].after_hours <= pair[0].after_hours {
+                return Err("rollout steps must be in rising time order".into());
+            }
+            if pair[1].percent < pair[0].percent {
+                return Err("a rollout percentage must not fall".into());
+            }
+        }
+        if self.steps.iter().any(|s| s.after_hours > MAX_AFTER_HOURS) {
+            return Err(format!(
+                "a rollout step is later than {MAX_AFTER_HOURS} hours"
+            ));
+        }
+        if self.steps.iter().any(|s| s.percent > 100) {
+            return Err("a rollout percentage is above 100".into());
+        }
+        Ok(())
+    }
 }
 
 /// One downloadable package.
@@ -83,6 +154,19 @@ impl Manifest {
         }
         if self.notes.chars().count() > MAX_NOTES_CHARS {
             return bad("its notes are too long".into());
+        }
+        if let Some(r) = &self.rollout
+            && let Err(e) = r.check()
+        {
+            return bad(e);
+        }
+        if self.withdrawn.len() > MAX_WITHDRAWN
+            || self
+                .withdrawn
+                .iter()
+                .any(|v| semver::Version::parse(v).is_err())
+        {
+            return bad("its withdrawn list is not a list of versions".into());
         }
         let prefix = format!("{DOWNLOAD_PREFIX}v{}/", self.version);
         for (platform, kinds) in &self.packages {

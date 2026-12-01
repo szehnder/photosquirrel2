@@ -6,9 +6,12 @@ use std::sync::Arc;
 use minisign_verify::PublicKey;
 use semver::Version;
 
+use ps_model::settings::UpdateChannel;
+
 use crate::dir::UpdateDir;
-use crate::state::{CheckRecord, UpdateState};
-use crate::transport::{Endpoint, Http, Transport};
+use crate::rollout::{self, Decision, Facts};
+use crate::state::{CheckRecord, FirstSeen, RolloutNote, UpdateState};
+use crate::transport::{Endpoint, Fetched, Http, Transport};
 use crate::{Manifest, UpdateError, build, history, keys, manifest, version};
 
 /// Free bytes for this user on the volume holding a path, `None` when unknown.
@@ -28,8 +31,19 @@ pub struct Updater {
     pub free_space: FreeSpace,
 }
 
+/// How a check is made (ADR-0131): on which channel, and whether the user asked for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    pub channel: UpdateChannel,
+    /// "Check for updates" (the application, the CLI, `--update-now`): a version outside the installation's
+    /// bucket is offered anyway, unless it is paused or withdrawn.
+    pub manual: bool,
+}
+
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// One short-lived value per check; boxing would change every match in the UI and the CLI for nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     UpToDate,
     Available(Manifest),
@@ -60,26 +74,61 @@ impl Updater {
         })
     }
 
-    /// Fetch, verify and judge the manifest; record the result in the state and the history.
+    /// A scheduled check on the stable channel: fetch, verify and judge the manifest; record the result in the
+    /// state and the history.
     pub fn check(&self) -> Result<Outcome, UpdateError> {
         self.check_at(crate::now_secs())
     }
 
     /// [`Updater::check`], recorded as made at `now` (seconds since the epoch).
     pub fn check_at(&self, now: i64) -> Result<Outcome, UpdateError> {
+        self.check_with(now, CheckOptions::default())
+    }
+
+    /// One check as `options` say, recorded as made at `now`.
+    pub fn check_with(&self, now: i64, options: CheckOptions) -> Result<Outcome, UpdateError> {
         if !self.release_build {
             return Err(UpdateError::DeveloperBuild);
         }
         // Fetch first, then read the state: what the user did during the request is kept.
-        let fetched = self.transport.fetch(
+        let fetched = self.transport.fetch_dated(
             &self.endpoint,
             &self.endpoint.manifest_url(),
             manifest::MAX_MANIFEST_BYTES,
         );
+        // The beta channel also reads the beta address: a second request with the same headers (ADR-0131).
+        let beta_fetched = (options.channel == UpdateChannel::Beta && fetched.is_ok()).then(|| {
+            self.transport.fetch_dated(
+                &self.endpoint,
+                &self.endpoint.beta_manifest_url(),
+                manifest::MAX_MANIFEST_BYTES,
+            )
+        });
         let mut state = UpdateState::load(&self.dir);
-        let result = fetched.and_then(|body| self.judge(&body, &mut state));
+        let result = fetched.and_then(|stable| {
+            let mut bodies = vec![stable];
+            match beta_fetched {
+                Some(Ok(beta)) => {
+                    state.beta_failure = None;
+                    bodies.push(beta);
+                }
+                // The stable result stands; the status says the beta address could not be read.
+                Some(Err(e)) => state.beta_failure = Some(e.to_string()),
+                None => state.beta_failure = None,
+            }
+            self.judge(&bodies, &mut state, now, options)
+        });
         let message = match &result {
-            Ok(Outcome::UpToDate) => "up to date".to_owned(),
+            Ok(Outcome::UpToDate) => match &state.rollout_note {
+                Some(n) if n.paused => {
+                    format!("PhotoSquirrel {} is paused by its publisher", n.version)
+                }
+                Some(n) => format!(
+                    "PhotoSquirrel {} is rolling out; Check for updates gets it now",
+                    n.version
+                ),
+                None => "up to date".to_owned(),
+            },
             Ok(Outcome::Available(m)) => format!("PhotoSquirrel {} is available", m.version),
             Err(e) => e.to_string(),
         };
@@ -108,21 +157,142 @@ impl Updater {
         result
     }
 
-    fn judge(&self, body: &[u8], state: &mut UpdateState) -> Result<Outcome, UpdateError> {
-        let m = manifest::verify(body, &self.keys)?;
-        let candidate = m.semver();
-        let highest = state
-            .highest_accepted
-            .as_deref()
-            .and_then(|v| Version::parse(v).ok());
+    /// Verify every fetched manifest, then decide what is offered. Nothing in `state` changes when a manifest
+    /// does not verify. The order is ADR-0131's: the withdrawn lists first (of every verified manifest, whatever
+    /// its version), then per manifest the replay rule, the version rules (ADR-0125), and only then the rollout,
+    /// which can only turn an offer into "not yet".
+    fn judge(
+        &self,
+        fetched: &[Fetched],
+        state: &mut UpdateState,
+        now: i64,
+        options: CheckOptions,
+    ) -> Result<Outcome, UpdateError> {
+        let verified = fetched
+            .iter()
+            .map(|f| manifest::verify(&f.body, &self.keys).map(|m| (m, f.date)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (m, _) in &verified {
+            state.add_withdrawn(&m.withdrawn);
+        }
+        state.drop_withdrawn();
+        let beta = options.channel == UpdateChannel::Beta;
         let skipped: Vec<Version> = state
             .skipped
             .iter()
             .filter_map(|v| Version::parse(v).ok())
             .collect();
-        let offered = version::offered(&self.installed, &candidate, highest.as_ref(), &skipped);
-        state.highest_accepted = Some(version::raise(highest.as_ref(), &candidate).to_string());
-        if offered {
+        let mut offers: Vec<Manifest> = Vec::new();
+        let mut note: Option<RolloutNote> = None;
+        for (m, date) in &verified {
+            let candidate = m.semver();
+            if state.is_withdrawn(&m.version) {
+                continue;
+            }
+            let highest = state
+                .highest_accepted
+                .as_deref()
+                .and_then(|v| Version::parse(v).ok());
+            // A lower revision of the newest accepted version is a replay: ignored whole.
+            if highest.as_ref() == Some(&candidate) && m.revision < state.accepted_revision {
+                continue;
+            }
+            let offered = version::offered_on(
+                &self.installed,
+                &candidate,
+                highest.as_ref(),
+                &skipped,
+                beta,
+            );
+            // The replay floor rises for every verified manifest, offered or not.
+            match highest.as_ref() {
+                Some(h) if *h > candidate => {}
+                Some(h) if *h == candidate => {
+                    state.accepted_revision = state.accepted_revision.max(m.revision);
+                }
+                _ => {
+                    state.highest_accepted = Some(candidate.to_string());
+                    state.accepted_revision = m.revision;
+                }
+            }
+            if !offered {
+                continue;
+            }
+            if state.first_seen.as_ref().is_none_or(|f| {
+                f.version != m.version && Version::parse(&f.version).is_ok_and(|v| v < candidate)
+            }) {
+                state.first_seen = Some(FirstSeen {
+                    version: m.version.clone(),
+                    at: now,
+                });
+            }
+            let (percent, bucket) = match &m.rollout {
+                None => (100, 0),
+                Some(r) => {
+                    // The response's date; without one, the time since this installation first saw the
+                    // version counts from the rollout's start, so a clock set ahead gains nothing.
+                    let time = (*date).or_else(|| {
+                        let first = state
+                            .first_seen
+                            .as_ref()
+                            .filter(|f| f.version == m.version)?;
+                        Some(r.start_secs()? + (now - first.at).max(0))
+                    });
+                    let seed = state.rollout_seed.get_or_insert_with(rollout::new_seed);
+                    (
+                        time.map_or(0, |t| r.percent_at(t)),
+                        rollout::bucket(seed, &m.version),
+                    )
+                }
+            };
+            let decision = rollout::decide(&Facts {
+                withdrawn: false,
+                percent,
+                urgent: m.urgent,
+                beta,
+                manual: options.manual,
+                manual_choice: state.manual_choice.as_deref() == Some(m.version.as_str()),
+                bucket,
+            });
+            match decision {
+                Decision::Offer => {
+                    if options.manual && m.rollout.is_some() {
+                        state.manual_choice = Some(m.version.clone());
+                    }
+                    offers.push(m.clone());
+                }
+                Decision::Paused => {
+                    let staged = state
+                        .available
+                        .as_ref()
+                        .is_some_and(|a| a.version == m.version)
+                        || state.ready.as_ref().is_some_and(|r| r.version == m.version);
+                    if staged {
+                        state.held = Some(m.version.clone());
+                    }
+                    note = note.or(Some(RolloutNote {
+                        version: m.version.clone(),
+                        paused: true,
+                    }));
+                }
+                Decision::Wait => {
+                    note = note.or(Some(RolloutNote {
+                        version: m.version.clone(),
+                        paused: false,
+                    }));
+                }
+                // Withdrawn versions never reach this point (skipped above).
+                Decision::Withdrawn => {}
+            }
+        }
+        let best = offers
+            .into_iter()
+            .max_by(|a, b| (a.semver(), a.revision).cmp(&(b.semver(), b.revision)));
+        if let Some(m) = best {
+            if state.held.as_deref() == Some(m.version.as_str()) {
+                state.held = None;
+            }
+            state.rollout_note = None;
             state.available = Some(m.clone());
             Ok(Outcome::Available(m))
         } else {
@@ -134,6 +304,7 @@ impl Updater {
             {
                 state.available = None;
             }
+            state.rollout_note = note;
             Ok(Outcome::UpToDate)
         }
     }
@@ -168,6 +339,9 @@ fn free_space_at(p: &Path) -> Option<u64> {
 fn free_space_at(_p: &Path) -> Option<u64> {
     None
 }
+
+#[cfg(test)]
+mod rollout_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

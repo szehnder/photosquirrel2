@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::UpdateError;
-use crate::build::{MANIFEST_URL, PRODUCT, RELEASE_HOSTS, SERVER_ENV};
+use crate::build::{BETA_MANIFEST_URL, MANIFEST_URL, PRODUCT, RELEASE_HOSTS, SERVER_ENV};
 
 pub const MAX_REDIRECTS: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -20,6 +20,13 @@ pub struct Opened {
     pub body: Box<dyn Read + Send>,
     /// The server answered a range request with the rest of the file (206); otherwise the body is the whole file.
     pub partial: bool,
+}
+
+/// A small file and the date its host stated in the first response (seconds since the epoch), if it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub body: Vec<u8>,
+    pub date: Option<i64>,
 }
 
 /// Where requests go: GitHub, or the loopback test server.
@@ -58,6 +65,14 @@ impl Endpoint {
         match self {
             Self::GitHub => MANIFEST_URL.to_owned(),
             Self::Loopback(o) => format!("{o}/update-manifest.json"),
+        }
+    }
+
+    /// The fixed beta manifest address: the asset of the rolling `beta-channel` release (ADR-0131).
+    pub fn beta_manifest_url(&self) -> String {
+        match self {
+            Self::GitHub => BETA_MANIFEST_URL.to_owned(),
+            Self::Loopback(o) => format!("{o}/beta/update-manifest.json"),
         }
     }
 
@@ -117,12 +132,33 @@ pub trait Transport: Send + Sync {
         range_from: Option<u64>,
     ) -> Result<Opened, UpdateError>;
 
-    /// GET a small file whole, at most `limit` bytes.
-    fn fetch(&self, endpoint: &Endpoint, url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
-        let opened = self.open(endpoint, url, None)?;
+    /// [`Transport::open`], also returning the `Date` of the first response (the host's own redirect, not the
+    /// redirect target's), parsed. A transport that cannot tell says `None`.
+    fn open_dated(
+        &self,
+        endpoint: &Endpoint,
+        url: &str,
+        range_from: Option<u64>,
+    ) -> Result<(Opened, Option<i64>), UpdateError> {
+        Ok((self.open(endpoint, url, range_from)?, None))
+    }
+
+    /// GET a small file whole, at most `limit` bytes, with the first response's date.
+    fn fetch_dated(
+        &self,
+        endpoint: &Endpoint,
+        url: &str,
+        limit: u64,
+    ) -> Result<Fetched, UpdateError> {
+        let (opened, date) = self.open_dated(endpoint, url, None)?;
         let mut body = Vec::new();
         copy_limited(opened.body, &mut body, limit)?;
-        Ok(body)
+        Ok(Fetched { body, date })
+    }
+
+    /// GET a small file whole, at most `limit` bytes.
+    fn fetch(&self, endpoint: &Endpoint, url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
+        Ok(self.fetch_dated(endpoint, url, limit)?.body)
     }
 }
 
@@ -165,8 +201,18 @@ impl Transport for Http {
         url: &str,
         range_from: Option<u64>,
     ) -> Result<Opened, UpdateError> {
+        self.open_dated(endpoint, url, range_from).map(|(o, _)| o)
+    }
+
+    fn open_dated(
+        &self,
+        endpoint: &Endpoint,
+        url: &str,
+        range_from: Option<u64>,
+    ) -> Result<(Opened, Option<i64>), UpdateError> {
         let mut url = url.to_owned();
-        for _ in 0..=MAX_REDIRECTS {
+        let mut date = None;
+        for hop in 0..=MAX_REDIRECTS {
             endpoint.allows(&url)?;
             let mut req = self
                 .agent
@@ -179,6 +225,14 @@ impl Transport for Http {
                 .call()
                 .map_err(|e| UpdateError::Network(e.to_string()))?;
             let status = resp.status().as_u16();
+            if hop == 0 {
+                // Only the first response: GitHub's own redirect, generated per request (ADR-0131).
+                date = resp
+                    .headers()
+                    .get("date")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(crate::rollout::parse_http_date);
+            }
             if (300..400).contains(&status) {
                 let location = resp
                     .headers()
@@ -192,10 +246,13 @@ impl Transport for Http {
                 return Err(UpdateError::Status(status));
             }
             let partial = status == 206 && range_from.is_some_and(|f| f > 0);
-            return Ok(Opened {
-                body: Box::new(resp.into_body().into_reader()),
-                partial,
-            });
+            return Ok((
+                Opened {
+                    body: Box::new(resp.into_body().into_reader()),
+                    partial,
+                },
+                date,
+            ));
         }
         Err(UpdateError::TooManyRedirects)
     }
@@ -250,6 +307,35 @@ pub fn copy_limited(
 mod tests {
     use super::*;
     use crate::testing::{Route, TestServer};
+
+    #[test]
+    fn the_date_is_the_first_responses_not_a_redirect_targets() {
+        let server = TestServer::start();
+        let manifest = b"{}".to_vec();
+        server.route("/update-manifest.json", Route::Redirect("/moved".into()));
+        server.route("/moved", Route::Body(manifest.clone()));
+        server.set_date_for("/update-manifest.json", 1_796_146_598);
+        server.set_date_for("/moved", 1_000_000_000);
+        let endpoint = Endpoint::loopback(&server.url()).expect("loopback");
+        let got = Http::new()
+            .fetch_dated(&endpoint, &endpoint.manifest_url(), 1024)
+            .expect("fetch");
+        assert_eq!(got.body, manifest);
+        assert_eq!(got.date, Some(1_796_146_598));
+        // A response without a readable date has none, and a malformed one reads as none.
+        server.set_date_for("/update-manifest.json", 0);
+        let got = Http::new()
+            .fetch_dated(&endpoint, &format!("{}/moved", server.url()), 1024)
+            .expect("fetch");
+        assert_eq!(got.date, Some(1_000_000_000));
+        let bare = TestServer::start();
+        bare.route("/update-manifest.json", Route::Body(manifest));
+        let endpoint = Endpoint::loopback(&bare.url()).expect("loopback");
+        let got = Http::new()
+            .fetch_dated(&endpoint, &endpoint.manifest_url(), 1024)
+            .expect("fetch");
+        assert_eq!(got.date, None);
+    }
 
     fn get(server: &TestServer, path: &str, limit: u64) -> (Result<u64, UpdateError>, Vec<u8>) {
         let endpoint = Endpoint::loopback(&server.url()).expect("loopback");

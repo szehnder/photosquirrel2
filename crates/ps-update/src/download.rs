@@ -19,6 +19,16 @@ pub fn space_needed(size: u64) -> u64 {
     size.saturating_mul(3)
 }
 
+/// Remove a staged payload (`ready/<version>/<name>`) that must not be installed: a withdrawn version, or an offer
+/// dropped by a channel change. Only the updater's own file; a missing file is fine (ADR-0131).
+pub fn discard_staged(file: &std::path::Path) {
+    if let Err(e) = fs::remove_file(file)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log::debug!("staged update {} not removed: {e}", file.display());
+    }
+}
+
 impl Updater {
     /// Download and verify the `kind` package of `manifest` for this platform, and record it as ready.
     pub fn download(&self, manifest: &Manifest, kind: &str) -> Result<Ready, UpdateError> {
@@ -34,6 +44,19 @@ impl Updater {
         let ready_dir = self.dir.ready_dir(&manifest.version);
         let target = ready_dir.join(&package.name);
         let state = UpdateState::load(&self.dir);
+        // Nothing is fetched for a version the publisher paused or withdrew (ADR-0131).
+        if state.held.as_deref() == Some(manifest.version.as_str()) {
+            return Err(UpdateError::Failed(format!(
+                "PhotoSquirrel {} is paused by its publisher",
+                manifest.version
+            )));
+        }
+        if state.is_withdrawn(&manifest.version) {
+            return Err(UpdateError::Failed(format!(
+                "PhotoSquirrel {} was withdrawn by its publisher",
+                manifest.version
+            )));
+        }
         if let Some(r) = state.ready.as_ref().filter(|r| {
             r.version == manifest.version && r.sha256 == package.sha256 && r.file.is_file()
         }) {
