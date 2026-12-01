@@ -749,12 +749,14 @@ impl SettingsWindow {
         v_flex()
             .id("setting-channel-confirm")
             .test_support()
-            .max_w(Tokens::settings_field_width())
+            .w(Tokens::settings_field_width())
+            .max_w_full()
             .gap(Tokens::space(2.0))
             .child(
                 div()
                     .text_size(Tokens::text_xs())
-                    .text_color(colors.warning)
+                    // Readable on both themes: the warning hue is for icons and chips, not for small text.
+                    .text_color(colors.text)
                     .child(
                         "Beta versions arrive before everyone else gets them and may have faults. A beta \
                          version may upgrade your catalog, and then you cannot go back to the version before \
@@ -763,6 +765,7 @@ impl SettingsWindow {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap(Tokens::space(2.0))
                     .child(action_button(
                         "setting-channel-confirm-beta",
