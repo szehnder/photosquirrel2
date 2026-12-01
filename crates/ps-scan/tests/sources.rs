@@ -750,7 +750,7 @@ fn scenario_sources_overlapping_refreshes_share_one_check() {
 }
 
 #[test]
-fn scenario_sources_panicking_check_reads_offline_then_recovers() {
+fn scenario_sources_a_panicking_check_reads_offline_then_recovers() {
     let tmp = tempfile::tempdir().expect("tmp");
     let root = small_drive(tmp.path(), "drive");
     let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));

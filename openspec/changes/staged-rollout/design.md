@@ -416,10 +416,11 @@ How to read it:
   then 25%, then the rest.
 - Caveats, which the command prints: replacing an asset resets its count (so the manifest's count restarts at each
   control action; the command shows the asset's upload time); resumed downloads, bots and mirrors inflate counts;
-  copies before R take the release at once. **Checked on 2026-12-01 (task 1.3):** a `curl -L` of
-  `releases/latest/download/update-manifest.json` answered 200, but `download_count` of that asset (v0.6.0, 2) had
-  not risen 8 seconds or several minutes later. GitHub's counts lag, so a single download cannot be confirmed
-  live. The command prints the caveat; the owner confirms the rise over a day in task 8.2.
+  copies before R take the release at once. **Checked on 2026-12-01 (task 1.3):** the
+  `download_count` of `update-manifest.json` on v0.6.0 was 2; one `curl -L` of `releases/latest/download/update-manifest.json`
+  (200) did not move it within minutes, and `cargo xtask rollout-status --tag v0.6.0` read 3 a few hours later. So a
+  download through the "latest" address is counted on the asset, with a lag of minutes to hours; the command prints
+  that caveat, and task 8.2 compares a day's increase with the number of checks.
 
 This shows that a ramp is moving. It cannot show that the new version *works* on those copies. That needs reports
 from installations, which is the separate draft `update-telemetry` (opt-in, ADR-0130, proposed); nothing here depends on
