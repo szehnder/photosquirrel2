@@ -1030,11 +1030,26 @@ mod rollout {
             Notice::Withdrawn {
                 version: "0.4.1".into(),
                 kept: Some("0.4.0".into()),
+                automatic: true,
             }
         );
         assert_eq!(
             notice.text(),
             "PhotoSquirrel 0.4.1 was withdrawn by its publisher. A corrected version will be installed as soon \
+             as it is published."
+        );
+        // With Tell me or Off nothing installs by itself: the notice promises an offer, not an installation (L1).
+        let (notify, _) = mode(UpdateMode::Notify);
+        let asks = UpdateService::new(
+            updater(&f.server, &f.dir, "0.4.1"),
+            appimage(&f.dir),
+            notify,
+            T0,
+            None,
+        );
+        assert_eq!(
+            asks.status().notice.unwrap().text(),
+            "PhotoSquirrel 0.4.1 was withdrawn by its publisher. A corrected version will be offered as soon \
              as it is published."
         );
         // Dismissed, and not shown again after a restart.

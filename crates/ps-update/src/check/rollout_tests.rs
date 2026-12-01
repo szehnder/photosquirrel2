@@ -691,3 +691,159 @@ fn the_greater_version_then_revision_of_two_manifests_wins() {
         Some("0.5.2")
     );
 }
+
+/// M2 (gate review): the replay floor is not lowered. A copy that saw the bad 0.5.2 while it was latest holds the
+/// floor at it, so the fallback 0.5.1 (older than the floor, newer than what is installed) is not offered to it;
+/// a copy that never saw 0.5.2 is offered the fallback.
+#[test]
+fn scenario_app_updates_withdrawal_leaves_a_copy_that_saw_the_bad_version_where_it_is() {
+    let server = TestServer::start();
+    server.set_date(Some(START));
+    // The bad 0.5.2 was latest: the copy checked and holds the floor at 0.5.2.
+    serve(&server, &plain("0.5.2"));
+    let seen = tempfile::tempdir().expect("tmp");
+    let saw = crate::testing::updater(&server, seen.path(), "0.5.0");
+    assert_eq!(
+        offered(&saw.check_with(START, SCHEDULED).expect("check")),
+        Some("0.5.2")
+    );
+    // Withdrawn: the latest release is 0.5.1 again, listing 0.5.2.
+    let mut fallback = plain("0.5.1");
+    fallback.revision = 1;
+    fallback.withdrawn = vec!["0.5.2".into()];
+    serve(&server, &fallback);
+    assert_eq!(
+        offered(&saw.check_with(START + H, MANUAL).expect("check")),
+        None
+    );
+    let s = UpdateState::load(&saw.dir);
+    assert!(s.available.is_none(), "the bad offer is dropped");
+    assert_eq!(
+        s.highest_accepted.as_deref(),
+        Some("0.5.2"),
+        "the floor stays"
+    );
+    // A copy that never saw the bad version is offered the fallback.
+    let fresh = tempfile::tempdir().expect("tmp");
+    let never = crate::testing::updater(&server, fresh.path(), "0.5.0");
+    assert_eq!(
+        offered(&never.check_with(START + H, SCHEDULED).expect("check")),
+        Some("0.5.1")
+    );
+    // A beta user who saw 0.6.0-rc.1 and goes back to stable is not offered a stable version below it.
+    serve(&server, &plain("0.5.9"));
+    serve_beta(&server, &plain("0.6.0-rc.1"));
+    let beta_dir = tempfile::tempdir().expect("tmp");
+    let beta = crate::testing::updater(&server, beta_dir.path(), "0.5.0");
+    assert_eq!(
+        offered(&beta.check_with(START, BETA).expect("check")),
+        Some("0.6.0-rc.1")
+    );
+    assert_eq!(
+        offered(&beta.check_with(START + H, SCHEDULED).expect("stable")),
+        None
+    );
+}
+
+/// L2: a manifest whose first step is 0% and whose ramp follows, at a time that cannot be told, is rolling out,
+/// not "paused by its publisher"; a real pause (one 0% step) still reads as one.
+#[test]
+fn scenario_app_updates_unknown_time_does_not_read_as_a_pause() {
+    let server = TestServer::start();
+    server.set_date(None);
+    let delayed = with_rollout(plain("0.5.1"), START, &[(0, 0), (48, 50), (120, 100)]);
+    serve(&server, &delayed);
+    let (_tmp, u) = installation(&server, "0.5.0", "0.5.1", 40);
+    // A first sighting of a newer version only: this version's own time cannot be told.
+    let mut state = UpdateState::load(&u.dir);
+    state.first_seen = Some(crate::state::FirstSeen {
+        version: "0.5.9".into(),
+        at: START,
+    });
+    state.save(&u.dir).expect("save");
+    assert_eq!(
+        offered(&u.check_with(START, SCHEDULED).expect("check")),
+        None
+    );
+    let s = UpdateState::load(&u.dir);
+    assert!(s.rollout_note.is_some_and(|n| !n.paused));
+    assert_eq!(
+        s.last_check.expect("recorded").message,
+        "PhotoSquirrel 0.5.1 is rolling out; Check for updates gets it now"
+    );
+    // The same without a date for a real pause, which is one 0% step, is a pause.
+    serve(&server, &with_rollout(plain("0.5.1"), START, &[(0, 0)]));
+    let (_t2, u2) = installation(&server, "0.5.0", "0.5.1", 40);
+    u2.check_with(START, SCHEDULED).expect("check");
+    assert!(
+        UpdateState::load(&u2.dir)
+            .rollout_note
+            .is_some_and(|n| n.paused)
+    );
+}
+
+/// L3: a response `Date` more than a day from the computer's clock is ignored, and the time since the first
+/// sighting counts instead.
+#[test]
+fn scenario_app_updates_date_far_from_the_clock_is_ignored() {
+    let server = TestServer::start();
+    // The rollout started 30 days ago; the response's date says so, but the computer's clock says it is "now".
+    let now = START + 30 * 24 * H;
+    serve(&server, &ramp("0.5.1"));
+    server.set_date(Some(START + 1_000 * H));
+    let (_tmp, u) = installation(&server, "0.5.0", "0.5.1", 40);
+    // Going by that date alone the ramp would be at 100%; the clock disagrees, so only the first sighting counts.
+    assert_eq!(offered(&u.check_with(now, SCHEDULED).expect("check")), None);
+    // 121 h after the first sighting the ramp has finished, by the same rule.
+    assert_eq!(
+        offered(&u.check_with(now + 121 * H, SCHEDULED).expect("check")),
+        Some("0.5.1")
+    );
+    // A date within a day of the clock is used as it is.
+    let (_t2, u2) = installation(&server, "0.5.0", "0.5.1", 40);
+    server.set_date(Some(START + 121 * H));
+    assert_eq!(
+        offered(
+            &u2.check_with(START + 121 * H + 3_600, SCHEDULED)
+                .expect("check")
+        ),
+        Some("0.5.1")
+    );
+}
+
+/// L7: only a staged file under the update folder is ever removed; a state naming another path leaves it alone.
+#[test]
+fn only_a_file_under_the_update_folder_is_discarded() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = crate::UpdateDir::at(tmp.path().join("updates"));
+    std::fs::create_dir_all(dir.root().join("ready/0.5.1")).expect("dirs");
+    let staged = dir.root().join("ready/0.5.1/PhotoSquirrel.AppImage");
+    std::fs::write(&staged, b"staged").expect("staged");
+    let user_file = tmp.path().join("IMG_0001.jpg");
+    std::fs::write(&user_file, b"a photo").expect("photo");
+    let sneaky = dir.root().join("ready/../../IMG_0001.jpg");
+    assert!(!crate::download::discard_staged(&dir, &user_file));
+    assert!(!crate::download::discard_staged(&dir, &sneaky));
+    assert!(
+        user_file.is_file(),
+        "a path outside the folder is never removed"
+    );
+    // Through a withdrawn list too: a state whose staged file is a user's file keeps it.
+    let mut state = UpdateState {
+        ready: Some(crate::state::Ready {
+            version: "0.5.1".into(),
+            kind: "appimage".into(),
+            file: user_file.clone(),
+            sha256: "0".repeat(64),
+            size: 1,
+        }),
+        withdrawn: vec!["0.5.1".into()],
+        ..Default::default()
+    };
+    assert!(state.drop_withdrawn(&dir));
+    assert!(state.ready.is_none() && user_file.is_file());
+    // The real staged file goes, and a file that is already gone is fine.
+    assert!(crate::download::discard_staged(&dir, &staged));
+    assert!(!staged.exists());
+    assert!(crate::download::discard_staged(&dir, &staged));
+}

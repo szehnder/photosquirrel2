@@ -556,7 +556,8 @@ impl SettingsWindow {
             search,
             fields,
             errors: HashMap::new(),
-            confirming_beta: false,
+            // Dev-only: scripted screenshots show the beta question without a click.
+            confirming_beta: std::env::var_os("PHOTOSQUIRREL_SETTINGS_CONFIRM_BETA").is_some(),
             focus: cx.focus_handle(),
             ai_panel: cx.new(|cx| crate::settings_ai::AiSettingsPanel::new(window, cx)),
             _subscriptions: subscriptions,

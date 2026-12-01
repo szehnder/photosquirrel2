@@ -241,7 +241,7 @@ impl UpdateState {
     /// Drop everything that would offer or install a withdrawn version: the offer, the staged payload (and its
     /// file in the update folder), the hold, a manual choice and "install on quit". Nothing installed is touched.
     /// Returns whether anything changed.
-    pub fn drop_withdrawn(&mut self) -> bool {
+    pub fn drop_withdrawn(&mut self, dir: &UpdateDir) -> bool {
         let mut changed = false;
         if self
             .available
@@ -257,7 +257,7 @@ impl UpdateState {
             .is_some_and(|r| self.withdrawn.contains(&r.version))
             && let Some(r) = self.ready.take()
         {
-            crate::download::discard_staged(&r.file);
+            crate::download::discard_staged(dir, &r.file);
             self.install_on_quit = false;
             changed = true;
         }

@@ -20,12 +20,28 @@ pub fn space_needed(size: u64) -> u64 {
 }
 
 /// Remove a staged payload (`ready/<version>/<name>`) that must not be installed: a withdrawn version, or an offer
-/// dropped by a channel change. Only the updater's own file; a missing file is fine (ADR-0131).
-pub fn discard_staged(file: &std::path::Path) {
-    if let Err(e) = fs::remove_file(file)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        log::debug!("staged update {} not removed: {e}", file.display());
+/// dropped by a channel change. Only a file under the updater's own folder is ever removed; any other path (a
+/// damaged or tampered state file naming a user's file) is refused and left alone. A missing file is fine.
+pub fn discard_staged(dir: &crate::UpdateDir, file: &std::path::Path) -> bool {
+    use std::path::Component;
+    let inside = file.starts_with(dir.root())
+        && !file
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+    if !inside {
+        log::warn!(
+            "not removing {}: it is outside the update folder",
+            file.display()
+        );
+        return false;
+    }
+    match fs::remove_file(file) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => {
+            log::debug!("staged update {} not removed: {e}", file.display());
+            false
+        }
     }
 }
 

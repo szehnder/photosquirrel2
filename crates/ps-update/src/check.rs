@@ -31,6 +31,9 @@ pub struct Updater {
     pub free_space: FreeSpace,
 }
 
+/// A response `Date` further than this from the computer's clock is not used for the rollout (seconds).
+pub const MAX_DATE_SKEW_S: i64 = 24 * 60 * 60;
+
 /// How a check is made (ADR-0131): on which channel, and whether the user asked for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckOptions {
@@ -175,7 +178,7 @@ impl Updater {
         for (m, _) in &verified {
             state.add_withdrawn(&m.withdrawn);
         }
-        state.drop_withdrawn();
+        state.drop_withdrawn(&self.dir);
         let beta = options.channel == UpdateChannel::Beta;
         let skipped: Vec<Version> = state
             .skipped
@@ -226,12 +229,16 @@ impl Updater {
                     at: now,
                 });
             }
-            let (percent, bucket) = match &m.rollout {
-                None => (100, 0),
+            // `unknown_time`: neither a usable date nor a first sighting, so where the schedule stands is not known.
+            let (percent, bucket, unknown_time) = match &m.rollout {
+                None => (100, 0, false),
                 Some(r) => {
-                    // The response's date; without one, the time since this installation first saw the
-                    // version counts from the rollout's start, so a clock set ahead gains nothing.
-                    let time = (*date).or_else(|| {
+                    // The response's date, unless it is more than a day from the computer's clock (a proxy's or a
+                    // broken clock's: then the clock cannot vouch for it); without one, the time since this
+                    // installation first saw the version counts from the rollout's start, so a clock set ahead
+                    // gains nothing.
+                    let date = (*date).filter(|d| (d - now).abs() <= MAX_DATE_SKEW_S);
+                    let time = date.or_else(|| {
                         let first = state
                             .first_seen
                             .as_ref()
@@ -239,21 +246,32 @@ impl Updater {
                         Some(r.start_secs()? + (now - first.at).max(0))
                     });
                     let seed = state.rollout_seed.get_or_insert_with(rollout::new_seed);
+                    let at = time.or_else(|| r.start_secs()).unwrap_or(0);
                     (
-                        time.map_or(0, |t| r.percent_at(t)),
+                        r.percent_at(at),
                         rollout::bucket(seed, &m.version),
+                        time.is_none(),
                     )
                 }
             };
-            let decision = rollout::decide(&Facts {
-                withdrawn: false,
-                percent,
-                urgent: m.urgent,
-                beta,
-                manual: options.manual,
-                manual_choice: state.manual_choice.as_deref() == Some(m.version.as_str()),
-                bucket,
-            });
+            let delayed_start = m
+                .rollout
+                .as_ref()
+                .is_some_and(|r| r.steps.iter().any(|s| s.percent > 0));
+            let decision = if unknown_time && percent == 0 && delayed_start {
+                // A first step of 0% followed by a ramp, at a time that cannot be told: not a pause.
+                Decision::Wait
+            } else {
+                rollout::decide(&Facts {
+                    withdrawn: false,
+                    percent,
+                    urgent: m.urgent,
+                    beta,
+                    manual: options.manual,
+                    manual_choice: state.manual_choice.as_deref() == Some(m.version.as_str()),
+                    bucket,
+                })
+            };
             match decision {
                 Decision::Offer => {
                     if options.manual && m.rollout.is_some() {

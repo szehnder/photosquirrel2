@@ -358,7 +358,8 @@ window size) when the delay is long; focus can still move.
   can use `cx.listener` and per-view caches.
 - Scripted screenshots of states that are not reachable by a shell `--command` in frame one use dev-only env
   hooks: `PHOTOSQUIRREL_REVIEW_TAB=suggestions` (Duplicates opens on similar shots) and
-  `PHOTOSQUIRREL_SETTINGS_SECTION=ai` (settings opens on a section), `PHOTOSQUIRREL_REPORTS_SCROLL=cleanup`
+  `PHOTOSQUIRREL_SETTINGS_SECTION=ai` (settings opens on a section), `PHOTOSQUIRREL_SETTINGS_CONFIRM_BETA=1` (the
+  Update channel row shows the beta question), `PHOTOSQUIRREL_REPORTS_SCROLL=cleanup`
   (Reports opens scrolled to the Cleanup panel). `photosquirrel --demo-ai-insights N`
   (hidden) stores recorded demo insights, shown with a "Demo data" chip.
 - `Role::CheckBox` (capital B); `InputState::masked(true)` hides a key while `value()` still returns it.

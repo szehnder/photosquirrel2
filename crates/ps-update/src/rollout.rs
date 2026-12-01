@@ -380,39 +380,98 @@ mod tests {
         assert_eq!(decide(&f(1, 1)), Decision::Wait);
     }
 
-    /// The table of design D4, over every combination of the facts that matter.
+    /// The table of design D4: hand-written rows driving the production `decide`, then the rules that must hold for
+    /// every combination of the facts.
     #[test]
     fn eligibility_table() {
-        for bits in 0u32..(1 << 6) {
-            let (withdrawn, urgent, beta, manual, manual_choice, in_bucket) = (
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-                bits & 16 != 0,
-                bits & 32 != 0,
-            );
-            for percent in [0u8, 5, 100] {
-                let bucket = if in_bucket { 0 } else { 99 };
-                let got = decide(&Facts {
+        use Decision::*;
+        // (withdrawn, percent, urgent, beta, manual, manual_choice, bucket) -> decision
+        #[rustfmt::skip]
+        let rows: &[((bool, u8, bool, bool, bool, bool, u8), Decision)] = &[
+            // 1: withdrawn beats everything.
+            ((true,  100, true,  true,  true,  true,  0),  Withdrawn),
+            ((true,  0,   false, false, false, false, 99), Withdrawn),
+            // 2: a pause beats urgent, beta, a manual check and an earlier manual choice.
+            ((false, 0,   true,  false, false, false, 0),  Paused),
+            ((false, 0,   false, true,  false, false, 0),  Paused),
+            ((false, 0,   false, false, true,  false, 0),  Paused),
+            ((false, 0,   false, false, false, true,  0),  Paused),
+            // 3: those who skip the ramp are offered it.
+            ((false, 5,   true,  false, false, false, 99), Offer),
+            ((false, 5,   false, true,  false, false, 99), Offer),
+            ((false, 5,   false, false, true,  false, 99), Offer),
+            ((false, 5,   false, false, false, true,  99), Offer),
+            // 4: the bucket, exactly at the edge.
+            ((false, 5,   false, false, false, false, 4),  Offer),
+            ((false, 5,   false, false, false, false, 5),  Wait),
+            ((false, 100, false, false, false, false, 99), Offer),
+            ((false, 1,   false, false, false, false, 0),  Offer),
+            ((false, 1,   false, false, false, false, 1),  Wait),
+            // 5: otherwise wait.
+            ((false, 25,  false, false, false, false, 60), Wait),
+        ];
+        for ((withdrawn, percent, urgent, beta, manual, manual_choice, bucket), want) in rows {
+            let got = decide(&Facts {
+                withdrawn: *withdrawn,
+                percent: *percent,
+                urgent: *urgent,
+                beta: *beta,
+                manual: *manual,
+                manual_choice: *manual_choice,
+                bucket: *bucket,
+            });
+            assert_eq!(
+                got,
+                *want,
+                "{:?}",
+                (
                     withdrawn,
                     percent,
                     urgent,
                     beta,
                     manual,
                     manual_choice,
-                    bucket,
-                });
-                let want = if withdrawn {
-                    Decision::Withdrawn
-                } else if percent == 0 {
-                    Decision::Paused
-                } else if urgent || beta || manual || manual_choice || bucket < percent {
-                    Decision::Offer
-                } else {
-                    Decision::Wait
-                };
-                assert_eq!(got, want, "{bits:06b} {percent}");
+                    bucket
+                )
+            );
+        }
+        // Properties over every combination: nothing is offered that a withdrawal or a pause forbids, and
+        // 100% offers everyone who is not withdrawn.
+        for bits in 0u32..(1 << 6) {
+            for percent in [0u8, 1, 5, 99, 100] {
+                for bucket in [0u8, 4, 5, 99] {
+                    let f = Facts {
+                        withdrawn: bits & 1 != 0,
+                        percent,
+                        urgent: bits & 2 != 0,
+                        beta: bits & 4 != 0,
+                        manual: bits & 8 != 0,
+                        manual_choice: bits & 16 != 0,
+                        bucket,
+                    };
+                    let got = decide(&f);
+                    if f.withdrawn {
+                        assert_eq!(got, Withdrawn, "{f:?}");
+                    } else if percent == 0 {
+                        assert_eq!(got, Paused, "{f:?}");
+                    } else {
+                        assert!(matches!(got, Offer | Wait), "{f:?}");
+                        if percent == 100 {
+                            assert_eq!(got, Offer, "{f:?}");
+                        }
+                        // Skipping the ramp only ever adds offers.
+                        let plain = Facts {
+                            urgent: false,
+                            beta: false,
+                            manual: false,
+                            manual_choice: false,
+                            ..f
+                        };
+                        if decide(&plain) == Offer {
+                            assert_eq!(got, Offer, "{f:?}");
+                        }
+                    }
+                }
             }
         }
     }

@@ -193,6 +193,8 @@ pub enum Notice {
     Withdrawn {
         version: String,
         kept: Option<String>,
+        /// Automatic updates are on: the corrected version installs itself; otherwise it is only offered.
+        automatic: bool,
     },
     /// "Updated to <version>" with What's new, once.
     Updated(String),
@@ -222,9 +224,12 @@ impl Notice {
                     f.version
                 ),
             },
-            Notice::Withdrawn { version, .. } => format!(
-                "PhotoSquirrel {version} was withdrawn by its publisher. A corrected version will be installed as \
-                 soon as it is published."
+            Notice::Withdrawn {
+                version, automatic, ..
+            } => format!(
+                "PhotoSquirrel {version} was withdrawn by its publisher. A corrected version will be {} as soon \
+                 as it is published.",
+                if *automatic { "installed" } else { "offered" }
             ),
             Notice::Updated(v) => format!("Updated to PhotoSquirrel {v}"),
             Notice::Ready(a) => format!(
@@ -402,7 +407,7 @@ impl UpdateService {
         let mut state = UpdateState::load(dir);
         let mut changed = state.available.take().is_some();
         if let Some(ready) = state.ready.take() {
-            ps_update::download::discard_staged(&ready.file);
+            ps_update::download::discard_staged(dir, &ready.file);
             changed = true;
         }
         for field in [&mut state.held, &mut state.manual_choice] {
@@ -839,6 +844,7 @@ fn notice(
         return Some(Notice::Withdrawn {
             version: installed.to_owned(),
             kept: state.kept.as_ref().map(|k| k.version.clone()),
+            automatic: mode == UpdateMode::Automatic,
         });
     }
     if let Some(t) = &state.trial
