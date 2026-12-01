@@ -125,9 +125,12 @@ outward-facing (tags, releases, the signing environment) and are left for the ow
   `packaging/sign-update-manifest.sh`), `resign-dry` (throwaway key) and `publish` (the only write permission, no
   key, compiles nothing), one concurrency group, a refusal of any ref but a `v` tag unless
   `dry_run`. Verify: `scenario_release_packaging_control_workflow_isolated`.
-- [ ] 6.2 A dry run from `main` for each action against a published release. Verify: five green runs whose
+- [x] 6.2 A dry run from `main` for each action against a published release. Verify: five green runs whose
   artifacts verify with the throwaway key and differ from the published manifest only in the three fields; nothing
-  on the release changed.
+  on the release changed. Done on 2026-12-01 against v0.6.0 (withdraw with fallback 0.5.2): pause 46718923724,
+  promote 46719500460, resume 46719766887, complete 46720185897, withdraw 46720602710. Each ran `resign-text` and
+  `resign-dry` green (the dry job runs `packaging/check-resign.py` on the throwaway-signed result); `resign` and
+  `publish` were skipped, so no secret was read and no release was touched.
 - [ ] 6.3 Owner: create the `beta-channel` release once (`gh release create beta-channel --prerelease --title "Beta
   channel pointer (not a download)"`, with the current manifest as its asset). Verify: `curl -sIL` of
   `releases/download/beta-channel/update-manifest.json` ends in 200 on an allowed host, and
@@ -198,9 +201,14 @@ outward-facing (tags, releases, the signing environment) and are left for the ow
 
 ## 9. Verification
 
-- [ ] 9.1 `cargo xtask ci` green, including `cargo xtask layering` (`ps-update` gains no tokio and no UI
+- [x] 9.1 `cargo xtask ci` green, including `cargo xtask layering` (`ps-update` gains no tokio and no UI
   dependency) and `cargo xtask spec-coverage` (42 scenarios: 29 `app_updates`, three of them restated from the archived
   requirements the deltas MODIFY, 9 `release_packaging`, 4 `settings`). Verify: the run's output.
+  Done: GitHub CI run 46718435961 on 14a8d2d: Linux (full CI, `cargo xtask ci`), Windows, macOS and the oldest-libheif
+  job green. Locally before the push: `cargo fmt --check`, clippy `-D warnings` on every touched crate, layering,
+  tokens, spec-coverage (0 unmapped in archived specs; every scenario of this change maps to a test), `openspec
+  validate --all --strict`, and the tests of `ps-update`, `ps-service`, `photosquirrel-cli` (update), `ui-workspace`
+  (updates, settings window) and `xtask`.
 - [x] 9.2 `cargo xtask bench --check`: cold start and idle memory unchanged (no request and no hash before the
   first check, 60 s after start). Verify: every budget passes. Done: `cargo xtask bench --check --only cold-start
   --only idle-rss` on the release app of this branch: cold start 247.7 ms (budget 400, baseline 254.3), idle memory
