@@ -12,12 +12,15 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ps_model::settings::{ExportProfile, MotionSetting, Settings, ThemeSetting, UpdateMode};
+use ps_model::settings::{
+    ExportProfile, MotionSetting, Settings, ThemeSetting, UpdateChannel, UpdateMode,
+};
 use ui_theme::Tokens;
 
 use crate::assets::IconName;
 use crate::keymap;
 use crate::settings::AppSettings;
+use crate::views::review_kit::{Tone, action_button};
 use crate::widgets::{eyebrow, kbd, segmented};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,6 +127,10 @@ const THEMES: &[&str] = &["Graphite dark", "Graphite light", "Match system"];
 const MOTIONS: &[&str] = &["Match system", "Reduce", "Full"];
 const PROFILES: &[&str] = &["Apple Photos", "Google Photos", "Lightroom"];
 const UPDATE_MODES: &[&str] = &["Automatic", "Tell me", "Off"];
+const UPDATE_CHANNELS: &[&str] = &["Stable", "Beta"];
+
+/// The setting whose choice of Beta asks first (spec "Update channel choice").
+const CHANNEL_KEY: &str = "updates.channel";
 
 fn index_of<T: PartialEq + Copy>(all: &[T], v: T) -> usize {
     all.iter().position(|x| *x == v).unwrap_or(0)
@@ -169,6 +176,18 @@ pub fn definitions() -> Vec<SettingDef> {
                         .unwrap_or(usize::MAX)
                 },
                 set: |s, i| s.updates.set_mode(UpdateMode::CHOICES[i]),
+            },
+        },
+        SettingDef {
+            key: "updates.channel",
+            section: General,
+            name: "Update channel",
+            description: "Stable gets each release as it is rolled out. Beta gets early versions at once, and \
+                          they may have faults.",
+            control: Control::Choice {
+                options: UPDATE_CHANNELS,
+                get: |s| index_of(&UpdateChannel::CHOICES, s.updates.channel),
+                set: |s, i| s.updates.set_channel(UpdateChannel::CHOICES[i]),
             },
         },
         SettingDef {
@@ -478,6 +497,8 @@ pub struct SettingsWindow {
     search: Entity<InputState>,
     fields: HashMap<&'static str, Entity<InputState>>,
     errors: HashMap<&'static str, String>,
+    /// Beta was chosen and waits for the confirmation (nothing is saved until it is given).
+    confirming_beta: bool,
     focus: FocusHandle,
     /// Provider, address, key, model, consent and connection test (`crate::settings_ai`).
     ai_panel: Entity<crate::settings_ai::AiSettingsPanel>,
@@ -535,10 +556,39 @@ impl SettingsWindow {
             search,
             fields,
             errors: HashMap::new(),
+            confirming_beta: false,
             focus: cx.focus_handle(),
             ai_panel: cx.new(|cx| crate::settings_ai::AiSettingsPanel::new(window, cx)),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Whether the beta confirmation is showing.
+    pub fn is_confirming_beta(&self) -> bool {
+        self.confirming_beta
+    }
+
+    /// The channel choice: Stable applies at once; Beta asks first and applies only when confirmed.
+    fn choose_channel(&mut self, ix: usize, cx: &mut Context<'_, Self>) {
+        let channel = UpdateChannel::CHOICES[ix];
+        if channel == UpdateChannel::Beta && AppSettings::get(cx).updates.channel != channel {
+            self.confirming_beta = true;
+        } else {
+            self.confirming_beta = false;
+            let _ = AppSettings::update(cx, |s| s.updates.set_channel(channel));
+        }
+        cx.notify();
+    }
+
+    fn confirm_beta(&mut self, cx: &mut Context<'_, Self>) {
+        self.confirming_beta = false;
+        let _ = AppSettings::update(cx, |s| s.updates.set_channel(UpdateChannel::Beta));
+        cx.notify();
+    }
+
+    fn cancel_beta(&mut self, cx: &mut Context<'_, Self>) {
+        self.confirming_beta = false;
+        cx.notify();
     }
 
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
@@ -633,6 +683,26 @@ impl SettingsWindow {
                     })
                     .into_any_element()
             }
+            Control::Choice { options, get, set } if def.key == CHANNEL_KEY => {
+                let _ = set;
+                let window = cx.entity().downgrade();
+                // While the confirmation shows, Beta is the highlighted choice though it is not saved yet.
+                let selected = if self.confirming_beta {
+                    index_of(&UpdateChannel::CHOICES, UpdateChannel::Beta)
+                } else {
+                    get(settings)
+                };
+                segmented(
+                    format!("setting-choice-{}", def.key),
+                    options,
+                    selected,
+                    move |ix, _, cx| {
+                        let _ = window.update(cx, |this, cx| this.choose_channel(ix, cx));
+                    },
+                    cx,
+                )
+                .into_any_element()
+            }
             Control::Choice { options, get, set } => {
                 let set = *set;
                 segmented(
@@ -672,6 +742,49 @@ impl SettingsWindow {
         }
     }
 
+    /// The question before Beta: what it means, and the two ways out (design D7).
+    fn render_beta_confirmation(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let colors = *ui_theme::colors(cx);
+        v_flex()
+            .id("setting-channel-confirm")
+            .test_support()
+            .max_w(Tokens::settings_field_width())
+            .gap(Tokens::space(2.0))
+            .child(
+                div()
+                    .text_size(Tokens::text_xs())
+                    .text_color(colors.warning)
+                    .child(
+                        "Beta versions arrive before everyone else gets them and may have faults. A beta \
+                         version may upgrade your catalog, and then you cannot go back to the version before \
+                         it. PhotoSquirrel never changes or deletes your photos in any version.",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(Tokens::space(2.0))
+                    .child(action_button(
+                        "setting-channel-confirm-beta",
+                        "Use beta versions",
+                        Some(IconName::Check),
+                        None,
+                        Tone::Primary,
+                        cx,
+                        |this, _, cx| this.confirm_beta(cx),
+                    ))
+                    .child(action_button(
+                        "setting-channel-stay-stable",
+                        "Stay on stable",
+                        None,
+                        None,
+                        Tone::Quiet,
+                        cx,
+                        |this, _, cx| this.cancel_beta(cx),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn render_item(
         &self,
         def: &SettingDef,
@@ -680,6 +793,8 @@ impl SettingsWindow {
         let colors = *ui_theme::colors(cx);
         let control = self.render_control(def, cx);
         let error = self.errors.get(def.key).cloned();
+        let confirm_beta = (def.key == CHANNEL_KEY && self.confirming_beta)
+            .then(|| self.render_beta_confirmation(cx));
         h_flex()
             .id(SharedString::from(format!("setting-{}", def.key)))
             .test_support()
@@ -714,6 +829,7 @@ impl SettingsWindow {
                     .items_end()
                     .gap(Tokens::space(1.0))
                     .child(control)
+                    .children(confirm_beta)
                     .children(error.map(|message| {
                         h_flex()
                             .id(SharedString::from(format!("setting-error-{}", def.key)))

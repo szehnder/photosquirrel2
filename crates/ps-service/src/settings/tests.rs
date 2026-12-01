@@ -368,3 +368,78 @@ fn scenario_settings_unknown_update_mode_rejected() {
         "{text}"
     );
 }
+
+#[test]
+fn scenario_settings_channel_defaults_to_stable() {
+    use ps_model::settings::UpdateChannel;
+    // An empty configuration directory.
+    let dir = temp();
+    let s = SettingsStore::in_dir(dir.path()).load().settings;
+    assert_eq!(s.updates.channel, UpdateChannel::Stable);
+    // A file written before the channel existed: stable, and every other value as it was.
+    let old = temp();
+    let store = SettingsStore::in_dir(old.path());
+    std::fs::write(
+        store.path(),
+        "settings_version = 4\n[appearance]\ntheme = \"light\"\n[updates]\nmode = \"notify\"\nprompt_dismissals = 2\n",
+    )
+    .unwrap();
+    let loaded = store.load();
+    assert!(loaded.recovered.is_none());
+    let s = loaded.settings;
+    assert_eq!(s.updates.channel, UpdateChannel::Stable);
+    assert_eq!(s.updates.mode, UpdateMode::Notify);
+    assert_eq!(s.updates.prompt_dismissals, 2);
+    assert_eq!(s.appearance.theme, ThemeSetting::Light);
+    // No settings-file version bump: it is still version 4.
+    store.save(&s).unwrap();
+    let text = std::fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("settings_version = 4"), "{text}");
+}
+
+#[test]
+fn scenario_settings_channel_persists_and_is_shared() {
+    use ps_model::settings::UpdateChannel;
+    let data = temp();
+    let app = SettingsStore::resolve(None, Some(data.path())).unwrap();
+    app.update(|s| s.updates.set_channel(UpdateChannel::Beta))
+        .unwrap();
+    // A restart, and the CLI resolving the same file, both read beta; the mode is what it was.
+    let restarted = SettingsStore::resolve(None, Some(data.path()))
+        .unwrap()
+        .load();
+    assert_eq!(restarted.settings.updates.channel, UpdateChannel::Beta);
+    assert_eq!(restarted.settings.updates.mode, UpdateMode::Undecided);
+    let text = std::fs::read_to_string(app.path()).unwrap();
+    assert!(text.contains("channel = \"beta\""), "{text}");
+}
+
+#[test]
+fn scenario_settings_unknown_channel_rejected() {
+    use ps_model::settings::UpdateChannel;
+    let dir = temp();
+    let store = SettingsStore::in_dir(dir.path());
+    std::fs::write(
+        store.path(),
+        "settings_version = 4\n[updates]\nchannel = \"nightly\"\n",
+    )
+    .unwrap();
+    let loaded = store.load();
+    assert!(
+        loaded.recovered.is_none(),
+        "one bad value is not a corrupt file"
+    );
+    let s = loaded.settings;
+    assert_eq!(s.updates.channel, UpdateChannel::Stable);
+    let errors = validate(&s);
+    assert!(
+        errors.iter().any(|e| e.key == "updates.channel"),
+        "{errors:?}"
+    );
+    assert!(store.save(&s).is_err());
+    let mut s = s;
+    s.updates.set_channel(UpdateChannel::Stable);
+    store.save(&s).unwrap();
+    let text = std::fs::read_to_string(store.path()).unwrap();
+    assert!(!text.contains("nightly"), "{text}");
+}

@@ -64,6 +64,9 @@ pub struct UpdateModel {
 /// update to the installer when the app quits. The caller does not start the service's own thread.
 pub fn install(service: UpdateService, mode: ModeCell, cx: &mut App) {
     mode.set(AppSettings::get(cx).updates.mode);
+    // The channel is read from the settings the same way; a change drops an offer that is not installed.
+    let channel = ps_service::updates::ChannelCell::new(AppSettings::get(cx).updates.channel);
+    service.set_channel_source(channel.source());
     service.refresh(now_secs());
     let started = (now_secs(), cx.background_executor().now());
     let model = cx.new(|_| UpdateModel {
@@ -78,6 +81,15 @@ pub fn install(service: UpdateService, mode: ModeCell, cx: &mut App) {
     });
     let followed = model.clone();
     cx.observe_global::<AppSettings>(move |cx| {
+        let saved_channel = AppSettings::get(cx).updates.channel;
+        if channel.get() != saved_channel {
+            channel.set(saved_channel);
+            // Dropping the offer touches files: off the interface thread. It makes no request.
+            let service = followed.read(cx).service.clone();
+            cx.background_executor()
+                .spawn(async move { service.channel_changed() })
+                .detach();
+        }
         let saved = AppSettings::get(cx).updates.mode;
         followed.update(cx, |m, cx| {
             if m.mode.get() != saved {
@@ -194,7 +206,11 @@ impl UpdateModel {
         self.run(
             move |s| {
                 Some(match s.check_now() {
-                    Ok(Outcome::UpToDate) => format!("PhotoSquirrel {installed} is up to date."),
+                    // A version the publisher paused is named, so "up to date" is not misread.
+                    Ok(Outcome::UpToDate) => match s.status().rollout {
+                        Some(r) => format!("{}. You have {installed}.", r.text()),
+                        None => format!("PhotoSquirrel {installed} is up to date."),
+                    },
                     Ok(Outcome::Available(m)) => {
                         format!("PhotoSquirrel {} is available. You have {installed}.", m.version)
                     }
@@ -591,6 +607,25 @@ pub(crate) fn banner(shell: &Shell, cx: &mut Context<'_, Shell>) -> Option<AnyEl
             };
             (IconName::TriangleAlert, notice.text(), body)
         }
+        Notice::Withdrawn { kept, .. } => {
+            if let Some(kept) = kept.clone() {
+                // The existing, guarded rollback (ADR-0126): refused after a catalog upgrade, with its reason.
+                let shell = shell_entity.clone();
+                actions.push(kit::button(
+                    "update-go-back",
+                    format!("Go back to {kept}"),
+                    Some(IconName::Undo2),
+                    Tone::Secondary,
+                    kit::on(move |_, w, cx| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |s, cx| s.restart_for_update(true, w, cx));
+                        }
+                    }),
+                    cx,
+                ));
+            }
+            (IconName::TriangleAlert, notice.text(), None)
+        }
         Notice::Updated(v) => {
             // The installed version's notes are no longer at hand: its release page has them.
             let link = release_page(v);
@@ -866,10 +901,27 @@ pub(crate) fn settings_group(cx: &App) -> Option<AnyElement> {
                 s.mode.label().into(),
             ))
             .child(row(
+                "settings-updates-channel",
+                "Channel",
+                s.channel.label().into(),
+            ))
+            .child(row(
                 "settings-updates-installation",
                 "Installed as",
                 install,
             ))
+            .children(
+                s.rollout
+                    .as_ref()
+                    .map(|r| row("settings-updates-rollout", "Rollout", r.text())),
+            )
+            .children(s.beta_failure.as_ref().map(|why| {
+                row(
+                    "settings-updates-beta-failure",
+                    "Beta check",
+                    format!("the beta check failed: {why}"),
+                )
+            }))
             .child(row("settings-updates-last-check", "Last check", last))
             .when(s.failing, |d| {
                 d.child(row(

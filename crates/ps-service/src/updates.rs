@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ps_model::settings::UpdateMode;
+use ps_model::settings::{UpdateChannel, UpdateMode};
 // The update types the UI shows are re-exported, so UI crates reach them through this facade (ADR-0027).
-pub use ps_update::check::{Outcome, Updater};
+pub use ps_update::check::{CheckOptions, Outcome, Updater};
 pub use ps_update::deliver::ManualInstall;
 use ps_update::history;
 pub use ps_update::history::Entry as HistoryEntry;
@@ -36,6 +36,9 @@ pub const TICK: Duration = Duration::from_secs(60);
 
 /// The current update mode, read from the app's settings in memory.
 pub type ModeSource = Arc<dyn Fn() -> UpdateMode + Send + Sync>;
+
+/// The current update channel, read from the app's settings in memory (ADR-0131).
+pub type ChannelSource = Arc<dyn Fn() -> UpdateChannel + Send + Sync>;
 
 /// What file-changing operation runs now (ADR-0065), in words for "Available when <it> finishes": `"the scan"`,
 /// `"the export"`, `"the cleanup"`; `None` when none does.
@@ -77,10 +80,67 @@ impl ModeCell {
     }
 }
 
+/// A channel the app's settings write and the service reads, from any thread.
+#[derive(Debug, Clone, Default)]
+pub struct ChannelCell(Arc<AtomicBool>);
+
+impl ChannelCell {
+    pub fn new(channel: UpdateChannel) -> Self {
+        let cell = Self::default();
+        cell.set(channel);
+        cell
+    }
+
+    pub fn set(&self, channel: UpdateChannel) {
+        self.0
+            .store(channel == UpdateChannel::Beta, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> UpdateChannel {
+        if self.0.load(Ordering::Relaxed) {
+            UpdateChannel::Beta
+        } else {
+            UpdateChannel::Stable
+        }
+    }
+
+    pub fn source(&self) -> ChannelSource {
+        let me = self.clone();
+        Arc::new(move || me.get())
+    }
+}
+
+/// A newer version this installation is not offered (yet): rolling out, or paused by its publisher. Never says
+/// which bucket this installation is in, or when it will be reached (ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutStatus {
+    pub version: String,
+    pub paused: bool,
+}
+
+impl RolloutStatus {
+    /// "PhotoSquirrel 0.5.1 is rolling out; Check for updates gets it now" or "... is paused by its publisher".
+    pub fn text(&self) -> String {
+        if self.paused {
+            format!("PhotoSquirrel {} is paused by its publisher", self.version)
+        } else {
+            format!(
+                "PhotoSquirrel {} is rolling out; Check for updates gets it now",
+                self.version
+            )
+        }
+    }
+}
+
 /// What the UI shows about updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStatus {
     pub mode: UpdateMode,
+    pub channel: UpdateChannel,
+    /// A newer version that is rolling out or paused, which this installation is not offered now.
+    pub rollout: Option<RolloutStatus>,
+    /// The beta address could not be read at the last check (the stable result stands).
+    pub beta_failure: Option<String>,
     pub installed: String,
     pub kind: Kind,
     /// Why this installation cannot install updates itself, or `None`.
@@ -129,6 +189,11 @@ pub enum Busy {
 pub enum Notice {
     /// "Couldn't install PhotoSquirrel <version>. You're still on <current>."
     Failed(Failure),
+    /// The installed version was withdrawn by its publisher: said once, with the guarded "Go back to <kept>".
+    Withdrawn {
+        version: String,
+        kept: Option<String>,
+    },
     /// "Updated to <version>" with What's new, once.
     Updated(String),
     /// Downloaded and verified: installs on quit, or Restart now.
@@ -157,6 +222,10 @@ impl Notice {
                     f.version
                 ),
             },
+            Notice::Withdrawn { version, .. } => format!(
+                "PhotoSquirrel {version} was withdrawn by its publisher. A corrected version will be installed as \
+                 soon as it is published."
+            ),
             Notice::Updated(v) => format!("Updated to PhotoSquirrel {v}"),
             Notice::Ready(a) => format!(
                 "PhotoSquirrel {} is ready. It installs when you quit.",
@@ -174,6 +243,8 @@ struct Shared {
     installation: Installation,
     mode: ModeSource,
     busy_probe: Mutex<Option<BusyProbe>>,
+    /// The channel the settings name; stable until [`UpdateService::set_channel_source`].
+    channel: Mutex<ChannelSource>,
     /// The installed CLI that becomes the installer helper.
     cli: Mutex<Option<std::path::PathBuf>>,
     started_at: i64,
@@ -211,13 +282,21 @@ impl UpdateService {
         {
             log::warn!("update state not saved: {e}");
         }
-        let status = compute_status(&updater, &installation, mode(), None, started_at);
+        let status = compute_status(
+            &updater,
+            &installation,
+            mode(),
+            UpdateChannel::Stable,
+            None,
+            started_at,
+        );
         Self {
             shared: Arc::new(Shared {
                 updater,
                 installation,
                 mode,
                 busy_probe: Mutex::new(None),
+                channel: Mutex::new(Arc::new(|| UpdateChannel::Stable)),
                 cli: Mutex::new(None),
                 started_at,
                 status: Mutex::new(status),
@@ -296,6 +375,51 @@ impl UpdateService {
         self.refresh(ps_update::now_secs());
     }
 
+    /// Tell the service where the update channel is chosen (Settings). Stable until then.
+    pub fn set_channel_source(&self, source: ChannelSource) {
+        *self
+            .shared
+            .channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = source;
+        self.refresh(ps_update::now_secs());
+    }
+
+    fn channel(&self) -> UpdateChannel {
+        let source = self
+            .shared
+            .channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        source()
+    }
+
+    /// The channel was changed in Settings: an offer that is not installed, and its staged file, are dropped, and
+    /// the next check decides afresh. Makes no request, whatever the mode (spec "Update channel setting").
+    pub fn channel_changed(&self) {
+        let dir = &self.shared.updater.dir;
+        let mut state = UpdateState::load(dir);
+        let mut changed = state.available.take().is_some();
+        if let Some(ready) = state.ready.take() {
+            ps_update::download::discard_staged(&ready.file);
+            changed = true;
+        }
+        for field in [&mut state.held, &mut state.manual_choice] {
+            changed |= field.take().is_some();
+        }
+        changed |= state.rollout_note.take().is_some();
+        changed |= std::mem::take(&mut state.install_on_quit);
+        state.beta_failure = None;
+        if let Err(e) = state.save(dir) {
+            log::warn!("update state not saved: {e}");
+        }
+        if changed {
+            history::record(dir, "channel", None, "the update channel changed");
+        }
+        self.refresh(ps_update::now_secs());
+    }
+
     /// The installed CLI the installer helper is copied from ([`installed_cli`] in the app).
     pub fn set_cli(&self, cli: std::path::PathBuf) {
         *self.shared.cli.lock().unwrap_or_else(|e| e.into_inner()) = Some(cli);
@@ -348,6 +472,8 @@ impl UpdateService {
             || !self.shared.installation.can_install()
             || state.fallback_offered.contains(&ready.version)
             || state.is_skipped(&ready.version)
+            || state.held.as_deref() == Some(ready.version.as_str())
+            || state.is_withdrawn(&ready.version)
         {
             return false;
         }
@@ -411,7 +537,14 @@ impl UpdateService {
     /// Check, download and hand the install to the helper now, for `--update-now` (the release round trip): the
     /// caller exits right after.
     pub fn update_now(&self) -> Result<String, UpdateError> {
-        let manifest = match self.shared.updater.check()? {
+        // `--update-now` is the release round trip's own check: manual, so a ramp never makes it flaky.
+        let manifest = match self.shared.updater.check_with(
+            ps_update::now_secs(),
+            CheckOptions {
+                channel: self.channel(),
+                manual: true,
+            },
+        )? {
             Outcome::Available(m) => m,
             Outcome::UpToDate => return Err(UpdateError::Failed("already up to date".into())),
         };
@@ -451,7 +584,7 @@ impl UpdateService {
             &UpdateState::load(&self.shared.updater.dir),
         );
         if due && self.shared.updater.release_build {
-            let _ = self.run_check(now);
+            let _ = self.run_check(now, false);
         }
         if mode != UpdateMode::Undecided {
             self.download_if_wanted(mode);
@@ -461,7 +594,7 @@ impl UpdateService {
 
     /// "Check for updates": one check now, whatever the mode (not in a developer build).
     pub fn check_now(&self) -> Result<Outcome, UpdateError> {
-        let r = self.run_check(ps_update::now_secs());
+        let r = self.run_check(ps_update::now_secs(), true);
         let mode = (self.shared.mode)();
         if mode != UpdateMode::Undecided {
             self.download_if_wanted(mode);
@@ -487,6 +620,7 @@ impl UpdateService {
         match self.status().notice {
             Some(Notice::Failed(_)) => state.last_failure = None,
             Some(Notice::Updated(v)) => state.announced = Some(v),
+            Some(Notice::Withdrawn { version, .. }) => state.withdrawn_noticed.push(version),
             Some(Notice::Ready(a) | Notice::Available(a) | Notice::Manual(a))
                 if !state.dismissed.contains(&a.version) =>
             {
@@ -519,9 +653,13 @@ impl UpdateService {
         self.refresh(ps_update::now_secs());
     }
 
-    fn run_check(&self, now: i64) -> Result<Outcome, UpdateError> {
+    fn run_check(&self, now: i64, manual: bool) -> Result<Outcome, UpdateError> {
         self.set_busy(Some(Busy::Checking));
-        let r = self.shared.updater.check_at(now);
+        let options = CheckOptions {
+            channel: self.channel(),
+            manual,
+        };
+        let r = self.shared.updater.check_with(now, options);
         self.set_busy(None);
         r
     }
@@ -543,13 +681,17 @@ impl UpdateService {
 
     fn download_available(&self) -> Result<(), UpdateError> {
         let state = UpdateState::load(&self.shared.updater.dir);
-        let (Some(manifest), Some(package)) =
-            (state.available, self.shared.installation.kind.package())
-        else {
+        let (Some(manifest), Some(package)) = (
+            state.available.clone(),
+            self.shared.installation.kind.package(),
+        ) else {
             return Ok(());
         };
         if !ps_update::version::newer(&manifest.version, &self.shared.updater.installed)
             || state.skipped.contains(&manifest.version)
+            // A paused or withdrawn version is neither downloaded nor installed; its staged file stays (ADR-0131).
+            || state.held.as_deref() == Some(manifest.version.as_str())
+            || state.is_withdrawn(&manifest.version)
         {
             return Ok(());
         }
@@ -585,6 +727,7 @@ impl UpdateService {
             &self.shared.updater,
             &self.shared.installation,
             (self.shared.mode)(),
+            self.channel(),
             busy,
             now,
         );
@@ -609,6 +752,7 @@ pub fn compute_status(
     updater: &Updater,
     installation: &Installation,
     mode: UpdateMode,
+    channel: UpdateChannel,
     busy: Option<Busy>,
     now: i64,
 ) -> UpdateStatus {
@@ -640,8 +784,30 @@ pub fn compute_status(
         available.as_ref(),
         ready.as_deref(),
     );
+    let rollout = state
+        .rollout_note
+        .as_ref()
+        .filter(|n| available.as_ref().is_none_or(|a| a.version != n.version))
+        .map(|n| RolloutStatus {
+            version: n.version.clone(),
+            paused: n.paused,
+        })
+        // An offer that is held says so too.
+        .or_else(|| {
+            state
+                .held
+                .as_ref()
+                .filter(|v| available.as_ref().is_some_and(|a| &a.version == *v))
+                .map(|v| RolloutStatus {
+                    version: v.clone(),
+                    paused: true,
+                })
+        });
     UpdateStatus {
         mode,
+        channel,
+        rollout,
+        beta_failure: state.beta_failure.clone(),
         installed,
         kind: installation.kind,
         cannot_install: installation.cannot_install.clone(),
@@ -667,6 +833,13 @@ fn notice(
 ) -> Option<Notice> {
     if let Some(f) = &state.last_failure {
         return Some(Notice::Failed(f.clone()));
+    }
+    // The version that runs was withdrawn by its publisher: said once (ADR-0131).
+    if state.is_withdrawn(installed) && !state.withdrawn_noticed.iter().any(|v| v == installed) {
+        return Some(Notice::Withdrawn {
+            version: installed.to_owned(),
+            kept: state.kept.as_ref().map(|k| k.version.clone()),
+        });
     }
     if let Some(t) = &state.trial
         && t.ok

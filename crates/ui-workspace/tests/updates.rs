@@ -391,3 +391,102 @@ fn scenario_settings_updates_group_shows_the_update_state(cx: &mut TestAppContex
         "the mode is a setting"
     );
 }
+
+/// Spec `settings` "Update channel choice": Beta asks first, and nothing is saved or requested until it is
+/// confirmed (ADR-0131).
+#[gpui_kit::test]
+fn scenario_settings_beta_needs_confirmation(cx: &mut TestAppContext) {
+    let dirs = Dirs::new();
+    write_settings(&dirs, "settings_version = 4\n[updates]\nmode = \"off\"\n");
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    let updates = updates_recorded(cx);
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    let channel = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|_, cx| AppSettings::get(cx).updates.channel)
+    };
+    assert_eq!(channel(&mut cx), ps_model::settings::UpdateChannel::Stable);
+    cx.simulate_keystrokes("ctrl-,");
+    assert!(exists("settings-window", &mut cx));
+    assert!(exists("setting-choice-updates.channel-1", &mut cx));
+    // Beta: the question appears, naming the risks, and nothing is saved yet.
+    click("setting-choice-updates.channel-1", &mut cx);
+    assert!(exists("setting-channel-confirm", &mut cx));
+    assert!(exists("setting-channel-confirm-beta", &mut cx));
+    assert_eq!(
+        label("setting-channel-confirm-beta", &mut cx).as_deref(),
+        Some("Use beta versions")
+    );
+    assert_eq!(channel(&mut cx), ps_model::settings::UpdateChannel::Stable);
+    // Cancel: still stable.
+    click("setting-channel-stay-stable", &mut cx);
+    assert!(!exists("setting-channel-confirm", &mut cx));
+    assert_eq!(channel(&mut cx), ps_model::settings::UpdateChannel::Stable);
+    // Again, and confirm: beta, saved, and the update mode is what it was.
+    click("setting-choice-updates.channel-1", &mut cx);
+    click("setting-channel-confirm-beta", &mut cx);
+    assert!(!exists("setting-channel-confirm", &mut cx));
+    assert_eq!(channel(&mut cx), ps_model::settings::UpdateChannel::Beta);
+    wait_until(&mut cx, "the settings file", |_| {
+        dirs.store().load().settings.updates.channel == ps_model::settings::UpdateChannel::Beta
+    });
+    assert_eq!(saved_mode(&dirs), UpdateMode::Off);
+    // Stable again needs no question.
+    click("setting-choice-updates.channel-0", &mut cx);
+    assert!(!exists("setting-channel-confirm", &mut cx));
+    assert_eq!(channel(&mut cx), ps_model::settings::UpdateChannel::Stable);
+    // With updates off, neither the question nor either change made a request.
+    idle_minutes(&mut cx, 5);
+    assert!(updates.recorded.lock().unwrap().is_empty(), "no request");
+}
+
+/// The notice for a withdrawn installed version, with the guarded "Go back" (spec `app-updates` "Notice on a
+/// withdrawn installed version"), in the banner.
+#[gpui_kit::test]
+fn the_withdrawn_notice_offers_go_back_and_is_dismissed_once(cx: &mut TestAppContext) {
+    use ps_update::testing::{Route, envelope, sample_manifest};
+    let dirs = Dirs::new();
+    automatic(&dirs);
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    // 0.4.0 runs; 0.3.9 is kept. The latest release is 0.3.9 again and lists 0.4.0 as withdrawn.
+    let updates = updates_offering(cx, "0.3.9", false, appimage);
+    let mut fallback = sample_manifest("0.3.9", &[("linux-x86_64", "appimage", b"0.3.9")]);
+    fallback.revision = 1;
+    fallback.withdrawn = vec!["0.4.0".into()];
+    updates.server.as_ref().unwrap().route(
+        "/update-manifest.json",
+        Route::Body(envelope(&fallback).into_bytes()),
+    );
+    let state = ps_update::UpdateState {
+        kept: Some(ps_update::state::Kept {
+            version: "0.3.9".into(),
+            path: updates.dir.join("kept"),
+            max_catalog_schema: 5,
+        }),
+        ..Default::default()
+    };
+    state.save(&ps_update::UpdateDir::at(&updates.dir)).unwrap();
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    idle_minutes(&mut cx, 2);
+    let title = label("update-banner-title", &mut cx).unwrap();
+    assert!(
+        title.starts_with("PhotoSquirrel 0.4.0 was withdrawn by its publisher."),
+        "{title}"
+    );
+    assert_eq!(
+        label("update-go-back", &mut cx).as_deref(),
+        Some("Go back to 0.3.9")
+    );
+    click("update-dismiss", &mut cx);
+    assert!(!exists("update-banner", &mut cx));
+    assert!(
+        updates
+            .state()
+            .withdrawn_noticed
+            .contains(&"0.4.0".to_owned())
+    );
+    // A day later it is not shown again.
+    idle_minutes(&mut cx, 24 * 60);
+    assert!(!exists("update-banner", &mut cx));
+}

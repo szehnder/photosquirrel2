@@ -453,7 +453,14 @@ mod trial {
         assert!(state.is_skipped("0.4.1"));
         // The previous version's next start says what happened.
         let old = updater(&i.f.server, &i.f.dir, "0.4.0");
-        let status = compute_status(&old, &i.installation, UpdateMode::Automatic, None, 0);
+        let status = compute_status(
+            &old,
+            &i.installation,
+            UpdateMode::Automatic,
+            UpdateChannel::Stable,
+            None,
+            0,
+        );
         assert_eq!(
             status.notice.unwrap().text(),
             "PhotoSquirrel 0.4.1 could not start, so 0.4.0 was put back."
@@ -472,7 +479,14 @@ mod trial {
             TrialStart::Kept
         );
         assert!(!i.calls.exists(), "no helper started");
-        let status = compute_status(&u, &i.installation, UpdateMode::Automatic, None, 0);
+        let status = compute_status(
+            &u,
+            &i.installation,
+            UpdateMode::Automatic,
+            UpdateChannel::Stable,
+            None,
+            0,
+        );
         assert!(
             status
                 .notice
@@ -597,7 +611,14 @@ mod trial {
         let i = installed(Some(27));
         let u = updater(&i.f.server, &i.f.dir, "0.4.0");
         record_failure(&u, "0.4.1", "the new version reported the wrong version");
-        let status = compute_status(&u, &i.installation, UpdateMode::Automatic, None, 0);
+        let status = compute_status(
+            &u,
+            &i.installation,
+            UpdateMode::Automatic,
+            UpdateChannel::Stable,
+            None,
+            0,
+        );
         assert_eq!(
             status.notice.unwrap().text(),
             "Couldn't install PhotoSquirrel 0.4.1. You're still on 0.4.0."
@@ -767,4 +788,260 @@ fn scenario_app_updates_quit_installs_a_ready_update() {
         std::fs::read_to_string(data.join("config/settings.toml")).unwrap(),
         "settings_version = 4\n"
     );
+}
+
+// ---- staged rollout, pause, withdrawal and channels (ADR-0131) ------------------------------------------------
+
+mod rollout {
+    use std::time::Duration;
+
+    use ps_update::testing::{seed_with_bucket, set_seed, with_rollout};
+
+    use super::*;
+
+    const T0: i64 = 1_800_000_000;
+
+    fn serve(f: &Fixture, m: &ps_update::Manifest) {
+        f.server.route(
+            "/update-manifest.json",
+            Route::Body(envelope(m).into_bytes()),
+        );
+    }
+
+    /// 0.4.1, offered with no rollout and staged in automatic mode, on an installation whose CLI records the
+    /// helper's start. Returns the service and the file the helper's arguments are written to.
+    #[cfg(unix)]
+    fn staged(f: &Fixture) -> (UpdateService, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = f.dir.parent().unwrap().to_path_buf();
+        let write_script = |p: &Path, body: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let location = root.join("Apps/PhotoSquirrel.AppImage");
+        write_script(&location, "echo 'photosquirrel 0.4.0'");
+        let calls = root.join("helper-calls.txt");
+        let cli = root.join("bin/photosquirrel-cli");
+        write_script(&cli, &format!("echo \"$@\" > '{}'", calls.display()));
+        std::fs::create_dir_all(root.join("data/config")).unwrap();
+        let installation = Installation {
+            kind: Kind::AppImage,
+            location,
+            cannot_install: None,
+        };
+        let (m, _) = mode(UpdateMode::Automatic);
+        let s = f.service(m, installation, T0);
+        s.set_cli(cli);
+        run(&s, T0, T0 + HOUR);
+        assert_eq!(s.status().ready.as_deref(), Some("0.4.1"));
+        (s, calls)
+    }
+
+    fn paused(revision: u64) -> ps_update::Manifest {
+        let payload = b"the 0.4.1 appimage";
+        let mut m = with_rollout(
+            sample_manifest("0.4.1", &[("linux-x86_64", "appimage", payload)]),
+            T0,
+            &[(0, 0)],
+        );
+        m.revision = revision;
+        m
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scenario_app_updates_pause_holds_a_staged_update() {
+        let f = Fixture::new(false);
+        let (s, calls) = staged(&f);
+        let staged_file = UpdateState::load(&UpdateDir::at(&f.dir))
+            .ready
+            .unwrap()
+            .file;
+        serve(&f, &paused(1));
+        s.check_now().unwrap();
+        // The user quits.
+        assert!(!s.on_quit(), "a paused version is not installed at quit");
+        assert!(!calls.exists(), "the installer was not started");
+        assert!(staged_file.is_file(), "the staged file is kept");
+        assert_eq!(
+            s.status().rollout.unwrap().text(),
+            "PhotoSquirrel 0.4.1 is paused by its publisher"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scenario_app_updates_resume_continues_the_held_offer() {
+        let f = Fixture::new(false);
+        let (s, calls) = staged(&f);
+        serve(&f, &paused(1));
+        s.check_now().unwrap();
+        assert!(!s.on_quit());
+        let downloads = f.payload_requests();
+        // A still higher revision with 100% in force.
+        let mut resumed = with_rollout(
+            sample_manifest(
+                "0.4.1",
+                &[("linux-x86_64", "appimage", b"the 0.4.1 appimage")],
+            ),
+            T0,
+            &[(0, 100)],
+        );
+        resumed.revision = 2;
+        serve(&f, &resumed);
+        s.check_now().unwrap();
+        assert!(s.on_quit(), "installed from the staged file");
+        assert_eq!(f.payload_requests(), downloads, "without a new download");
+        let mut args = String::new();
+        for _ in 0..200 {
+            args = std::fs::read_to_string(&calls).unwrap_or_default();
+            if !args.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(args.starts_with("update finish --plan "), "{args}");
+        assert!(s.status().rollout.is_none());
+    }
+
+    #[test]
+    fn scenario_app_updates_manual_check_during_a_pause() {
+        let f = Fixture::new(false);
+        serve(&f, &paused(1));
+        let (m, _) = mode(UpdateMode::Off);
+        let s = f.service(m, appimage(&f.dir), T0);
+        let outcome = s.check_now().unwrap();
+        assert_eq!(outcome, Outcome::UpToDate, "nothing is offered");
+        let status = s.status();
+        assert_eq!(
+            status.rollout.unwrap().text(),
+            "PhotoSquirrel 0.4.1 is paused by its publisher"
+        );
+        assert_eq!(
+            status.last_check.unwrap().message,
+            "PhotoSquirrel 0.4.1 is paused by its publisher"
+        );
+        assert_eq!(f.payload_requests(), 0);
+    }
+
+    #[test]
+    fn scenario_app_updates_status_names_a_version_that_is_rolling_out() {
+        let f = Fixture::new(false);
+        let ramp = with_rollout(
+            sample_manifest(
+                "0.4.1",
+                &[("linux-x86_64", "appimage", b"the 0.4.1 appimage")],
+            ),
+            T0,
+            &[(0, 5), (48, 25), (120, 100)],
+        );
+        serve(&f, &ramp);
+        f.server.set_date(Some(T0 + HOUR));
+        let seed = seed_with_bucket("0.4.1", 40);
+        set_seed(&UpdateDir::at(&f.dir), &seed);
+        let (m, _) = mode(UpdateMode::Automatic);
+        let s = f.service(m, appimage(&f.dir), T0 + 2 * HOUR);
+        run(&s, T0 + 2 * HOUR, T0 + 3 * HOUR);
+        let status = s.status();
+        assert_eq!(status.channel.id(), "stable");
+        let rollout = status.rollout.clone().unwrap();
+        assert_eq!(
+            rollout.text(),
+            "PhotoSquirrel 0.4.1 is rolling out; Check for updates gets it now"
+        );
+        assert!(status.available.is_none() && f.payload_requests() == 0);
+        // Neither the seed nor the bucket is part of what is shown.
+        let shown = format!("{status:?}");
+        assert!(!shown.contains(&seed) && !shown.contains("bucket"));
+        // "Check for updates" gets it now.
+        assert!(matches!(s.check_now().unwrap(), Outcome::Available(_)));
+    }
+
+    #[test]
+    fn channel_change_drops_an_uninstalled_offer_and_makes_no_request() {
+        let f = Fixture::new(false);
+        let (m, _) = mode(UpdateMode::Automatic);
+        let s = f.service(m, appimage(&f.dir), T0);
+        run(&s, T0, T0 + HOUR);
+        let state = UpdateState::load(&UpdateDir::at(&f.dir));
+        let staged_file = state.ready.unwrap().file;
+        assert!(staged_file.is_file() && state.available.is_some());
+        let requests = f.server.requests().len();
+        let cell = ChannelCell::new(UpdateChannel::Stable);
+        s.set_channel_source(cell.source());
+        cell.set(UpdateChannel::Beta);
+        s.channel_changed();
+        let state = UpdateState::load(&UpdateDir::at(&f.dir));
+        assert!(state.available.is_none() && state.ready.is_none());
+        assert!(!staged_file.exists(), "its staged file is dropped too");
+        assert_eq!(s.status().channel, UpdateChannel::Beta);
+        // And back: nothing to drop, still no request.
+        cell.set(UpdateChannel::Stable);
+        s.channel_changed();
+        assert_eq!(f.server.requests().len(), requests, "no request");
+        // With the mode off or undecided, a channel change is just as quiet.
+        for mode_value in [UpdateMode::Off, UpdateMode::Undecided] {
+            let (m, _) = mode(mode_value);
+            let quiet = f.service(m, appimage(&f.dir), T0);
+            quiet.set_channel_source(cell.source());
+            quiet.channel_changed();
+        }
+        assert_eq!(f.server.requests().len(), requests);
+    }
+
+    #[test]
+    fn scenario_app_updates_installed_withdrawn_version_shows_a_notice() {
+        let f = Fixture::new(false);
+        let dir = UpdateDir::at(&f.dir);
+        // 0.4.1 runs; 0.4.0 is kept for "Go back".
+        let state = UpdateState {
+            kept: Some(ps_update::state::Kept {
+                version: "0.4.0".into(),
+                path: f.dir.join("kept"),
+                max_catalog_schema: 5,
+            }),
+            ..Default::default()
+        };
+        state.save(&dir).unwrap();
+        // The latest release is 0.4.0 again, at revision 1, and lists 0.4.1 as withdrawn.
+        let mut fallback = sample_manifest(
+            "0.4.0",
+            &[("linux-x86_64", "appimage", b"the 0.4.0 appimage")],
+        );
+        fallback.revision = 1;
+        fallback.withdrawn = vec!["0.4.1".into()];
+        serve(&f, &fallback);
+        let (m, _) = mode(UpdateMode::Automatic);
+        let running = |started| {
+            UpdateService::new(
+                updater(&f.server, &f.dir, "0.4.1"),
+                appimage(&f.dir),
+                m.clone(),
+                started,
+                None,
+            )
+        };
+        let s = running(T0);
+        s.check_now().unwrap();
+        let notice = s.status().notice.unwrap();
+        assert_eq!(
+            notice,
+            Notice::Withdrawn {
+                version: "0.4.1".into(),
+                kept: Some("0.4.0".into()),
+            }
+        );
+        assert_eq!(
+            notice.text(),
+            "PhotoSquirrel 0.4.1 was withdrawn by its publisher. A corrected version will be installed as soon \
+             as it is published."
+        );
+        // Dismissed, and not shown again after a restart.
+        s.dismiss();
+        assert!(s.status().notice.is_none());
+        let restarted = running(T0 + DAY);
+        assert!(restarted.status().notice.is_none());
+        assert_eq!(restarted.status().kept.as_deref(), Some("0.4.0"));
+    }
 }

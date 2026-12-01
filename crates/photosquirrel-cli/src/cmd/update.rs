@@ -25,6 +25,13 @@ use crate::out::emit;
 pub struct StatusOut {
     pub installed: String,
     pub mode: &'static str,
+    /// `stable` or `beta` (ADR-0131).
+    pub channel: &'static str,
+    /// A newer version that is rolling out or paused, which this installation is not offered now. Never the
+    /// installation's bucket.
+    pub rollout: Option<RolloutOut>,
+    /// The beta address could not be read at the last check.
+    pub beta_failure: Option<String>,
     pub kind: &'static str,
     pub can_install: bool,
     pub cannot_install: Option<String>,
@@ -45,6 +52,24 @@ pub struct StatusOut {
     pub network_used: bool,
 }
 
+/// One check the user asked for: on the settings' channel, and offering a version outside the installation's
+/// rollout bucket (spec "Manual check skips the ramp").
+fn manual_check(ctx: &Ctx, u: &ps_update::check::Updater) -> Result<Outcome> {
+    let options = ps_update::check::CheckOptions {
+        channel: ctx.settings()?.updates.channel,
+        manual: true,
+    };
+    Ok(u.check_with(ps_update::now_secs(), options)?)
+}
+
+/// The rollout entry of `update status`.
+#[derive(Serialize)]
+pub struct RolloutOut {
+    pub version: String,
+    /// `rolling_out` or `paused`.
+    pub state: &'static str,
+}
+
 fn updater() -> Result<ps_update::check::Updater> {
     svc::updater_for_this_build().context("the update folder")
 }
@@ -53,14 +78,28 @@ fn updater() -> Result<ps_update::check::Updater> {
 pub fn status_out(ctx: &Ctx) -> Result<StatusOut> {
     let u = updater()?;
     let installation = svc::this_installation();
-    let mode = ctx.settings()?.updates.mode;
-    let status = svc::compute_status(&u, &installation, mode, None, ps_update::now_secs());
+    let settings = ctx.settings()?;
+    let (mode, channel) = (settings.updates.mode, settings.updates.channel);
+    let status = svc::compute_status(
+        &u,
+        &installation,
+        mode,
+        channel,
+        None,
+        ps_update::now_secs(),
+    );
     let state = UpdateState::load(&u.dir);
     let history = ps_update::history::read(&u.dir);
     let skip = history.len().saturating_sub(10);
     let out = StatusOut {
         installed: status.installed.clone(),
         mode: mode.id(),
+        channel: channel.id(),
+        rollout: status.rollout.as_ref().map(|r| RolloutOut {
+            version: r.version.clone(),
+            state: if r.paused { "paused" } else { "rolling_out" },
+        }),
+        beta_failure: status.beta_failure.clone(),
         kind: installation.kind.id(),
         can_install: installation.can_install(),
         cannot_install: installation.cannot_install.clone(),
@@ -91,6 +130,23 @@ pub fn status(ctx: &Ctx) -> Result<()> {
     emit(ctx.json, "update status", &out, |o| {
         println!("PhotoSquirrel {} ({})", o.installed, o.kind);
         println!("updates:     {}", o.mode);
+        println!("channel:     {}", o.channel);
+        if let Some(r) = &o.rollout {
+            if r.state == "paused" {
+                println!(
+                    "rollout:     PhotoSquirrel {} is paused by its publisher",
+                    r.version
+                );
+            } else {
+                println!(
+                    "rollout:     PhotoSquirrel {} is rolling out; `update check` gets it now",
+                    r.version
+                );
+            }
+        }
+        if let Some(f) = &o.beta_failure {
+            println!("beta check:  failed ({f})");
+        }
         match &o.cannot_install {
             None => println!("installs:    by itself, when you quit"),
             Some(r) => println!("installs:    not by itself ({r})"),
@@ -138,7 +194,7 @@ struct CheckOut {
 pub fn check(ctx: &Ctx) -> Result<()> {
     let u = updater()?;
     let installation = svc::this_installation();
-    let outcome = u.check()?;
+    let outcome = manual_check(ctx, &u)?;
     let m = match &outcome {
         Outcome::Available(m) => Some(m),
         Outcome::UpToDate => None,
@@ -184,7 +240,7 @@ pub fn install(ctx: &Ctx, yes: bool) -> Result<()> {
     let u = updater()?;
     let installation = svc::this_installation();
     let current = u.installed.to_string();
-    let manifest = match u.check()? {
+    let manifest = match manual_check(ctx, &u)? {
         Outcome::Available(m) => m,
         Outcome::UpToDate => {
             return emit(

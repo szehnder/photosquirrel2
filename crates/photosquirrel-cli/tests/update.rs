@@ -232,3 +232,48 @@ fn update_mode_set_in_settings_is_what_the_cli_reports() {
     let v = json(ok(&env.run(&["--json", "update", "status"])));
     assert_eq!(v["data"]["mode"], "notify");
 }
+
+/// The channel is shared with the app: `update status` reports it, and a beta check is two requests (ADR-0131).
+#[test]
+fn update_channel_set_in_settings_is_what_the_cli_reports() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.data.join("config")).unwrap();
+    let write = |channel: &str| {
+        std::fs::write(
+            env.data.join("config/settings.toml"),
+            format!("settings_version = 4\n[updates]\nmode = \"off\"\nchannel = \"{channel}\"\n"),
+        )
+        .unwrap();
+    };
+    write("stable");
+    let v = json(ok(&env.run(&["--json", "update", "status"])));
+    assert_eq!(v["data"]["channel"], "stable");
+    assert!(v["data"]["rollout"].is_null());
+    write("beta");
+    env.offer("appimage", b"payload");
+    let v = json(ok(&env.run(&["--json", "update", "status"])));
+    assert_eq!(v["data"]["channel"], "beta");
+    assert!(
+        env.server.requests().is_empty(),
+        "status opens no connection"
+    );
+    // A stable check is one request; a beta check is two (the beta address is a 404 here, which is fine).
+    write("stable");
+    ok(&env.run(&["--json", "update", "check"]));
+    assert_eq!(env.server.requests().len(), 1);
+    write("beta");
+    let v = json(ok(&env.run(&["--json", "update", "check"])));
+    assert_eq!(
+        env.server.requests().len(),
+        3,
+        "one more stable and one beta request"
+    );
+    assert_eq!(v["data"]["available"], "99.0.0");
+    let status = json(ok(&env.run(&["--json", "update", "status"])));
+    assert!(
+        status["data"]["beta_failure"]
+            .as_str()
+            .is_some_and(|m| m.contains("404")),
+        "{status}"
+    );
+}
