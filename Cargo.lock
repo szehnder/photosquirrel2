@@ -10288,6 +10288,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "proc-macro2",
+ "ps-telemetry",
  "ps-update",
  "semver",
  "serde",

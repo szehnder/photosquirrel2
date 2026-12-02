@@ -24,10 +24,14 @@ and copies those best copies into one clean library folder ready for Apple Photo
 - **Nothing of yours is deleted.** PhotoSquirrel never deletes or moves your source files or the finished copies
   in your library. The only files it ever removes are ones it made itself: unfinished `.partial` export copies,
   preview-cache entries and its own temporary and control files.
-- **No telemetry.** The app sends nothing about you or your photos anywhere: no analytics and no crash reports.
-  It checks for updates only if you said yes when it asked, and a check sends nothing about you (see
-  [Updates](#updates)). The only other network traffic is the optional AI feature below, and only after you
-  start it.
+- **No telemetry unless you turn it on.** By default the app sends nothing about you or your photos anywhere: no
+  analytics and no crash reports. It checks for updates only if you said yes when it asked, and a check sends
+  nothing about you (see [Updates](#updates)). Two things are off until you turn them on, each asked for
+  separately: anonymous health reports (the app's version, your operating system and whether updates worked) and
+  crash reports. Neither contains your name, an ID, a path or anything about your photos, and Settings shows every
+  report word for word (see [what is sent](docs/telemetry.md)). The only other network traffic is the optional AI
+  feature below, and only after you start it. This version has no collector address yet, so it cannot send
+  reports at all.
 
 ## What it does
 
@@ -122,6 +126,30 @@ updates), whether to keep itself up to date. **Nothing is sent before you answer
   and install only when you ask) or **Off**. **Check for updates** (Settings, or the command palette) always
   works, whatever you chose. From the command line: `photosquirrel-cli update status` (no network),
   `update check`, `update install --yes` and `update rollback --yes`.
+
+### Reports (off unless you turn them on)
+
+Nothing here is sent by default, and answering the update question does not turn it on. Once, at a later start,
+PhotoSquirrel asks whether to share **anonymous health reports**; neither button is preselected and closing the
+card means no. Settings → General → **Privacy** has the switch (one click turns it off and deletes anything waiting)
+and **See exactly what is sent**: the exact report waiting, the last 10 sent, and an example before you say yes.
+
+- **What a report holds.** The app's version, your operating system family and `major.minor` version, the CPU
+  architecture, how PhotoSquirrel was installed, the day (never a time), your update choice, and whether checks,
+  downloads and installs worked, with a short reason class such as `network`. No ID of any kind (reports cannot
+  be linked to each other), no locale or time zone, no name, path or file name, nothing about your photos, sources
+  or catalog, and no text of an error message. [`docs/telemetry.md`](docs/telemetry.md) is the complete schema.
+- **How it is sent.** At most one small HTTPS `POST` a day, never in the first minute, to one built-in address,
+  with no cookie and no redirect. A failed send is silent and waits for the next day. The collector (open source,
+  in `collector/`) keeps daily counts only and does not store IP addresses. The network operators in between, and
+  the hosting provider, can see an IP address, as for any request.
+- **Crash reports** are a separate choice (off, ask each time, or always): the version, the system fields, the
+  place in PhotoSquirrel's own code where it stopped and where in the program it was. Never the panic message,
+  memory or a file name; with *ask*, the whole report is shown first.
+- **Forcing it off.** `PHOTOSQUIRREL_TELEMETRY=0` or `DO_NOT_TRACK=1` in the environment turns both off. The
+  command-line program, the update helper and developer builds never send reports.
+- **This version has no collector address yet**, so it records and sends nothing even if you turn reports on, and
+  Settings says so.
 
 ### Requirements
 

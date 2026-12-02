@@ -43,6 +43,14 @@ pub fn raise(highest_accepted: Option<&Version>, candidate: &Version) -> Version
     }
 }
 
+/// Whether version text `a` is newer than version text `b`; unreadable versions are not.
+pub fn newer_text(a: &str, b: &str) -> bool {
+    match (Version::parse(a), Version::parse(b)) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,13 +111,5 @@ mod tests {
     fn skipped_versions_are_not_offered() {
         assert!(!offered(&v("0.4.0"), &v("0.4.1"), None, &[v("0.4.1")]));
         assert!(offered(&v("0.4.0"), &v("0.4.2"), None, &[v("0.4.1")]));
-    }
-}
-
-/// Whether version text `a` is newer than version text `b`; unreadable versions are not.
-pub fn newer_text(a: &str, b: &str) -> bool {
-    match (Version::parse(a), Version::parse(b)) {
-        (Ok(a), Ok(b)) => a > b,
-        _ => false,
     }
 }

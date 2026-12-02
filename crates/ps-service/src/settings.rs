@@ -399,6 +399,6 @@ pub fn preview_cache_bytes(settings: &Settings) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod telemetry_tests;
+#[cfg(test)]
+mod tests;

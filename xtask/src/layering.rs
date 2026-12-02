@@ -30,12 +30,49 @@ const IO: &[&str] = &[
     "ps-llm",
     "ps-export",
     "ps-update",
+    "ps-telemetry",
     "ps-service",
     "photosquirrel-cli",
 ];
 const UI: &[&str] = &["ui-theme", "ui-gallery", "ui-workspace", "photosquirrel"];
 /// Engine crates UI crates must not depend on directly (dev-dependencies for tests are fine).
-const BEHIND_FACADE: &[&str] = &["ps-catalog", "ps-scan", "ps-llm", "ps-export", "ps-update"];
+const BEHIND_FACADE: &[&str] = &[
+    "ps-catalog",
+    "ps-scan",
+    "ps-llm",
+    "ps-export",
+    "ps-update",
+    "ps-telemetry",
+];
+
+/// The CLI never reports (ADR-0137): none of its sources names the telemetry crate or the service.
+pub fn cli_telemetry_violations(root: &Path) -> Result<Vec<String>> {
+    fn walk(dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path)?;
+                for word in ["ps_telemetry", "TelemetryService", "telemetry::"] {
+                    if text.contains(word) {
+                        out.push(format!(
+                            "{} mentions `{word}`: the CLI never reports (ADR-0137)",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let dir = root.join("crates/photosquirrel-cli/src");
+    if dir.exists() {
+        walk(&dir, &mut out)?;
+    }
+    Ok(out)
+}
 
 /// Direct dependencies of a UI crate that bypass the facade, as violation messages.
 pub fn facade_violations(krate: &str, direct: &[&str]) -> Vec<String> {
@@ -100,7 +137,22 @@ pub fn check(root: &Path) -> Result<()> {
     violations.extend(read_only_violations(&root.join("crates/ps-scan/tests"))?);
     violations.extend(move_violations(root)?);
     violations.extend(scratch_violations(root)?);
+    violations.extend(cli_telemetry_violations(root)?);
     for (name, id) in &members {
+        if name == "photosquirrel-cli" {
+            let direct: Vec<&str> = deps
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| names.get(d).map(String::as_str))
+                .collect();
+            if direct.contains(&"ps-telemetry") {
+                violations.push(
+                    "`photosquirrel-cli` must not depend on `ps-telemetry` directly (ADR-0137)"
+                        .into(),
+                );
+            }
+        }
         if UI.contains(&name.as_str()) {
             let direct: Vec<&str> = deps
                 .get(id)
@@ -111,6 +163,9 @@ pub fn check(root: &Path) -> Result<()> {
             violations.extend(facade_violations(name, &direct));
         }
         let forbidden: &[&str] = if CORE.contains(&name.as_str()) {
+            &["tokio", "gpui-kit"]
+        } else if name == "ps-telemetry" {
+            // No async runtime in the crate that sends reports (ADR-0137).
             &["tokio", "gpui-kit"]
         } else if IO.contains(&name.as_str()) {
             &["gpui-kit"]
@@ -462,6 +517,31 @@ pub const MOVE_ALLOWED: &[(&str, &[&str], &str)] = &[
         "xtask/src/package.rs",
         &["remove_dir_all", "remove_file", "fs::copy"],
         "staging release packages from build outputs under the target dir",
+    ),
+    (
+        "xtask/src/telemetry_report.rs",
+        &["fs::copy"],
+        "keeping the unstripped desktop binary's symbols under the target dir (ADR-0138)",
+    ),
+    (
+        "xtask/src/release_stats.rs",
+        &["fs::rename"],
+        "the stats report's own file, written atomically",
+    ),
+    (
+        "crates/ps-telemetry/src/store.rs",
+        &["fs::rename", "remove_file"],
+        "atomic writes of the report queue, sent log and state in the app's own telemetry folder (ADR-0137)",
+    ),
+    (
+        "crates/ps-telemetry/src/crash.rs",
+        &["remove_file", "remove_dir_all"],
+        "stored crash reports in the app's own telemetry folder (ADR-0138)",
+    ),
+    (
+        "crates/ps-service/src/telemetry.rs",
+        &["remove_file"],
+        "deleting a crash report in the app's own telemetry folder once sent or discarded (ADR-0138)",
     ),
     (
         "crates/ps-update/src/state.rs",

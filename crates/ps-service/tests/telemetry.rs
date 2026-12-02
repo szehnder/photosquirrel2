@@ -77,7 +77,8 @@ fn build(
 ) -> Fx {
     let tmp = tempfile::Builder::new().prefix(user).tempdir().unwrap();
     let root = tmp.path().to_path_buf();
-    let tdir = TelemetryDir::at(tdir_override.map_or_else(|| root.join("telemetry"), Path::to_path_buf));
+    let tdir =
+        TelemetryDir::at(tdir_override.map_or_else(|| root.join("telemetry"), Path::to_path_buf));
     let udir = UpdateDir::at(root.join("updates"));
     let rec = Arc::new(Rec {
         posts: Mutex::default(),
@@ -139,7 +140,8 @@ fn all_bytes(dir: &Path) -> String {
 }
 
 fn check_ok(f: &Fx, now: i64) {
-    f.svc.observe(Observation::Check(Ok(CheckOutcome::Available)), now);
+    f.svc
+        .observe(Observation::Check(Ok(CheckOutcome::Available)), now);
 }
 
 /// The trial of `version` passed its first frame, replacing `previous`.
@@ -191,11 +193,22 @@ fn scenario_telemetry_only_listed_events_are_recorded() {
     trial_passed(&f, "0.5.1", "0.5.0");
     f.svc.first_frame(UpdateMode::Automatic, T0 + 10);
     let names = names(&f);
-    for n in ["active_day", "update_check", "update_download", "update_install"] {
+    for n in [
+        "active_day",
+        "update_check",
+        "update_download",
+        "update_install",
+    ] {
         assert!(names.contains(&n), "{n} missing from {names:?}");
     }
     assert!(names.iter().all(|n| {
-        ["active_day", "update_check", "update_download", "update_install"].contains(n)
+        [
+            "active_day",
+            "update_check",
+            "update_download",
+            "update_install",
+        ]
+        .contains(n)
     }));
 }
 
@@ -275,7 +288,11 @@ fn scenario_telemetry_events_from_before_the_opt_in_are_never_sent() {
     assert!(!f.tdir.exists());
     on(&f);
     f.svc.first_frame(UpdateMode::Automatic, T0 + 3600);
-    assert_eq!(names(&f), ["active_day"], "no event about the earlier update");
+    assert_eq!(
+        names(&f),
+        ["active_day"],
+        "no event about the earlier update"
+    );
 }
 
 #[test]
@@ -283,7 +300,9 @@ fn scenario_telemetry_a_failure_with_a_path_in_its_message_records_only_the_clas
     let f = fx();
     on(&f);
     f.svc.first_frame(UpdateMode::Automatic, T0);
-    let io = ps_update::UpdateError::Io(std::io::Error::other("/home/anna_canary/Photos/IMG_0001.jpg"));
+    let io = ps_update::UpdateError::Io(std::io::Error::other(
+        "/home/anna_canary/Photos/IMG_0001.jpg",
+    ));
     let mut s = UpdateState::load(&f.udir);
     s.last_failure = Some(Failure {
         at: T0,
@@ -311,19 +330,31 @@ fn scenario_telemetry_every_update_error_maps_to_a_class() {
         (E::DeveloperBuild, C::Other),
         (E::Network("x".into()), C::Network),
         (E::Status(500), C::HttpStatus),
-        (E::UntrustedRedirect("evil.test".into()), C::UntrustedRedirect),
+        (
+            E::UntrustedRedirect("evil.test".into()),
+            C::UntrustedRedirect,
+        ),
         (E::TooManyRedirects, C::UntrustedRedirect),
         (E::Insecure("http://x".into()), C::UntrustedRedirect),
         (E::TooLarge(1), C::HashMismatch),
         (E::BadSignature, C::Signature),
         (E::BadManifest("x".into()), C::Signature),
         (E::Mismatch, C::HashMismatch),
-        (E::NoSpace { needed: 2, available: 1 }, C::NoSpace),
+        (
+            E::NoSpace {
+                needed: 2,
+                available: 1,
+            },
+            C::NoSpace,
+        ),
         (E::BadServerOverride("x".into()), C::Other),
         (E::StillRunning, C::Other),
         (E::Failed("x".into()), C::Other),
         (E::VersionMismatch("x".into()), C::VersionCheck),
-        (E::Fallback(PathBuf::from("/home/anna/Downloads/x")), C::OsRefused),
+        (
+            E::Fallback(PathBuf::from("/home/anna/Downloads/x")),
+            C::OsRefused,
+        ),
         (E::Stopped, C::Other),
         (E::Io(std::io::Error::other("x")), C::Io),
     ];
@@ -349,7 +380,10 @@ fn canary_events(f: &Fx, now: i64) {
 fn scenario_telemetry_reports_from_two_installations_are_indistinguishable() {
     let a = build("0.5.1", "anna_laptop", |_| {}, None);
     let b = build("0.5.1", "bob_desktop_other", |_| {}, None);
-    for (f, seed) in [(&a, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), (&b, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")] {
+    for (f, seed) in [
+        (&a, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        (&b, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+    ] {
         on(f);
         let mut s = UpdateState::load(&f.udir);
         s.rollout_seed = Some(seed.into());
@@ -378,7 +412,11 @@ fn scenario_telemetry_rollout_seed_and_bucket_never_appear() {
     f.svc.tick(T0 + 3600);
     assert_eq!(posts(&f).len(), 1);
     let everything = format!("{}{}", all_bytes(f.tdir.root()), posts(&f)[0].1);
-    assert!(!everything.contains(seed) && !everything.contains("seed") && !everything.contains("bucket"));
+    assert!(
+        !everything.contains(seed)
+            && !everything.contains("seed")
+            && !everything.contains("bucket")
+    );
     assert!(!everything.contains("beta") && !everything.contains("channel"));
 }
 
@@ -411,7 +449,10 @@ fn scenario_telemetry_one_report_a_day() {
         }
     }
     assert!((2..=3).contains(&times.len()), "{times:?}");
-    assert!(times.iter().all(|t| *t >= T0 + 60), "none in the first 60 s");
+    assert!(
+        times.iter().all(|t| *t >= T0 + 60),
+        "none in the first 60 s"
+    );
     assert!(times.windows(2).all(|w| w[1] - w[0] >= DAY), "{times:?}");
 }
 
@@ -455,7 +496,10 @@ fn scenario_telemetry_offline_for_a_month() {
             }
         }
     }
-    assert!(attempts.windows(2).all(|w| w[1] - w[0] >= DAY), "{attempts:?}");
+    assert!(
+        attempts.windows(2).all(|w| w[1] - w[0] >= DAY),
+        "{attempts:?}"
+    );
     assert!(attempts.len() <= 40);
     let today = schema::Day::from_epoch(T0 + 39 * DAY).epoch_days();
     let queue = store::queue(&f.tdir);
@@ -494,7 +538,10 @@ fn scenario_telemetry_off_deletes_the_queue_and_stops_sending() {
     canary_events(&f, T0);
     assert!(f.tdir.queue_file().exists());
     f.svc.set_choices(HealthReports::Off, CrashReports::Off);
-    assert!(!f.tdir.queue_file().exists(), "the queue is deleted at once");
+    assert!(
+        !f.tdir.queue_file().exists(),
+        "the queue is deleted at once"
+    );
     for i in 0..(48 * 60) {
         let now = T0 + 120 + i * 60;
         check_ok(&f, now);
@@ -506,12 +553,20 @@ fn scenario_telemetry_off_deletes_the_queue_and_stops_sending() {
 
 #[test]
 fn scenario_telemetry_environment_override() {
-    let f = build("0.5.1", "anna", |c| c.forced_off = Some("DO_NOT_TRACK"), None);
+    let f = build(
+        "0.5.1",
+        "anna",
+        |c| c.forced_off = Some("DO_NOT_TRACK"),
+        None,
+    );
     on(&f);
     canary_events(&f, T0);
     f.svc.tick(T0 + 3600);
     assert!(posts(&f).is_empty() && !f.tdir.exists());
-    assert_eq!(f.svc.availability(), Availability::ForcedOff("DO_NOT_TRACK"));
+    assert_eq!(
+        f.svc.availability(),
+        Availability::ForcedOff("DO_NOT_TRACK")
+    );
     assert_eq!(
         f.svc.unavailable_text().as_deref(),
         Some("Switched off by your system (DO_NOT_TRACK)")
@@ -521,10 +576,15 @@ fn scenario_telemetry_environment_override() {
 #[test]
 fn scenario_telemetry_cli_and_developer_builds_stay_silent() {
     // A developer build has no address and is not a release build.
-    let f = build("0.5.1", "anna", |c| {
-        c.release_build = false;
-        c.endpoint = None;
-    }, None);
+    let f = build(
+        "0.5.1",
+        "anna",
+        |c| {
+            c.release_build = false;
+            c.endpoint = None;
+        },
+        None,
+    );
     on(&f);
     for i in 0..(48 * 60) {
         let now = T0 + i * 60;
@@ -552,7 +612,12 @@ fn scenario_telemetry_no_address_means_no_reports() {
     }
     assert!(posts(&f).is_empty() && !f.tdir.exists());
     assert_eq!(f.svc.availability(), Availability::NoAddress);
-    assert!(f.svc.unavailable_text().unwrap().contains("can't be sent yet"));
+    assert!(
+        f.svc
+            .unavailable_text()
+            .unwrap()
+            .contains("can't be sent yet")
+    );
 }
 
 #[test]
@@ -613,7 +678,10 @@ fn server(status: u16, location: Option<String>) -> (String, Arc<Mutex<Vec<(Stri
                 .as_ref()
                 .map(|l| format!("Location: {l}\r\n"))
                 .unwrap_or_default();
-            let _ = write!(out, "HTTP/1.1 {status} X\r\n{loc}Content-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = write!(
+                out,
+                "HTTP/1.1 {status} X\r\n{loc}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
         }
     });
     (url, seen)
@@ -621,10 +689,15 @@ fn server(status: u16, location: Option<String>) -> (String, Arc<Mutex<Vec<(Stri
 
 fn real(url: &str) -> Fx {
     let url = url.to_owned();
-    build("0.5.1", "anna", move |c| {
-        c.transport = Arc::new(ps_telemetry::send::Http::new());
-        c.endpoint = Endpoint::resolve(true, "", Some(&url));
-    }, None)
+    build(
+        "0.5.1",
+        "anna",
+        move |c| {
+            c.transport = Arc::new(ps_telemetry::send::Http::new());
+            c.endpoint = Endpoint::resolve(true, "", Some(&url));
+        },
+        None,
+    )
 }
 
 #[test]
@@ -641,7 +714,9 @@ fn scenario_telemetry_request_carries_no_identifiers() {
     assert!(head.starts_with("post /v1/report http/1.1"), "{head}");
     assert!(!head.contains('?'), "no query string");
     assert!(head.contains("user-agent: photosquirrel\r\n"));
-    assert!(!head.contains("cookie") && !head.contains("authorization") && !head.contains("referer"));
+    assert!(
+        !head.contains("cookie") && !head.contains("authorization") && !head.contains("referer")
+    );
     assert_eq!(String::from_utf8(seen[0].1.clone()).unwrap(), shown);
 }
 
@@ -654,7 +729,10 @@ fn scenario_telemetry_redirect_refused() {
     f.svc.tick(T0 + 3600);
     assert_eq!(seen.lock().unwrap().len(), 1, "no second request");
     let snap = f.svc.snapshot(UpdateMode::Automatic, T0 + 3600);
-    assert!(snap.sent.is_empty() && snap.waiting.is_some(), "the send counts as failed");
+    assert!(
+        snap.sent.is_empty() && snap.waiting.is_some(),
+        "the send counts as failed"
+    );
 }
 
 #[test]
@@ -663,8 +741,14 @@ fn scenario_telemetry_update_request_unchanged_by_reports() {
     let mut requests = Vec::new();
     for reports in [true, false] {
         let server = TestServer::start();
-        let m = sample_manifest("0.5.2", &[("linux-x86_64", "appimage", b"payload".as_slice())]);
-        server.route("/update-manifest.json", Route::Body(envelope(&m).into_bytes()));
+        let m = sample_manifest(
+            "0.5.2",
+            &[("linux-x86_64", "appimage", b"payload".as_slice())],
+        );
+        server.route(
+            "/update-manifest.json",
+            Route::Body(envelope(&m).into_bytes()),
+        );
         let tmp = tempfile::tempdir().unwrap();
         let up = updater(&server, &tmp.path().join("updates"), "0.5.1");
         let f = fx();
@@ -682,7 +766,16 @@ fn scenario_telemetry_update_request_unchanged_by_reports() {
             server
                 .requests()
                 .into_iter()
-                .map(|r| (r.path, r.query, r.headers.into_iter().filter(|(k, _)| k != "host").collect::<Vec<_>>()))
+                .map(|r| {
+                    (
+                        r.path,
+                        r.query,
+                        r.headers
+                            .into_iter()
+                            .filter(|(k, _)| k != "host")
+                            .collect::<Vec<_>>(),
+                    )
+                })
                 .collect::<Vec<_>>(),
         );
     }

@@ -69,8 +69,15 @@ fn scenario_telemetry_envelope_holds_only_the_documented_fields() {
     let text = serialize(&report);
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["arch", "events", "kind", "os", "schema"], "exactly the documented keys");
-    assert!(text.starts_with("{\"schema\":1,\"os\":"), "documented field order");
+    assert_eq!(
+        keys,
+        ["arch", "events", "kind", "os", "schema"],
+        "exactly the documented keys"
+    );
+    assert!(
+        text.starts_with("{\"schema\":1,\"os\":"),
+        "documented field order"
+    );
     assert_eq!(v["os"]["family"], "linux");
     assert_eq!(v["os"]["distribution"], "ubuntu");
     assert_eq!(v["os"]["version"], "24.04");
@@ -87,7 +94,11 @@ fn scenario_telemetry_extra_field_rejected_by_the_client_schema() {
     assert!(parse_report(&extra).is_err());
     let value = text.replacen("\"automatic\"", "\"sometimes\"", 1);
     assert!(parse_report(&value).is_err());
-    let in_event = text.replacen("\"name\":\"active_day\"", "\"name\":\"active_day\",\"locale\":\"de\"", 1);
+    let in_event = text.replacen(
+        "\"name\":\"active_day\"",
+        "\"name\":\"active_day\",\"locale\":\"de\"",
+        1,
+    );
     assert!(parse_report(&in_event).is_err());
     assert!(parse_report(&text).is_ok());
 }
@@ -128,10 +139,16 @@ fn scenario_telemetry_unknown_field_rejected() {
     let invalid = fixtures("invalid");
     assert!(valid.len() >= 12 && invalid.len() >= 20);
     for (name, text) in &valid {
-        assert!(accepts(name, text), "the client schema rejects valid fixture {name}");
+        assert!(
+            accepts(name, text),
+            "the client schema rejects valid fixture {name}"
+        );
     }
     for (name, text) in &invalid {
-        assert!(!accepts(name, text), "the client schema accepts invalid fixture {name}");
+        assert!(
+            !accepts(name, text),
+            "the client schema accepts invalid fixture {name}"
+        );
     }
 }
 
@@ -139,8 +156,23 @@ fn scenario_telemetry_unknown_field_rejected() {
 fn scenario_telemetry_only_counters_stored() {
     // The collector's tables hold counters and the closed values only: no address, header, time or body column.
     let sql = std::fs::read_to_string(root().join("collector/migrations/0001_init.sql")).unwrap();
-    let lower: String = sql.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n").to_lowercase();
-    for banned in ["ip", "header", "agent", "created", "arrived", "timestamp", "body", "raw", "cookie"] {
+    let lower: String = sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    for banned in [
+        "ip",
+        "header",
+        "agent",
+        "created",
+        "arrived",
+        "timestamp",
+        "body",
+        "raw",
+        "cookie",
+    ] {
         assert!(
             !lower
                 .split(|c: char| !c.is_alphanumeric())

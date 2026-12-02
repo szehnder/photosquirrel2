@@ -1,0 +1,83 @@
+name: Release stats
+
+# Adoption from GitHub's public data, no change to the app and nothing from any installation (ADR-0130, stage 0).
+# GitHub publishes only running download totals, so once a day this reads them and appends one row per release asset
+# to release-stats.csv on the orphan branch `stats`. A download is not an installation (see the file's header).
+#
+# Safe to merge before the owner creates anything: the `collect` job only reads the public API; the `publish` job
+# is the only job that can write, runs no cargo, and does nothing (a notice, a successful end) while the `stats`
+# branch does not exist. Owner task: create and protect the branch (docs/releasing.md).
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-stats
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Read the counts
+    if: github.repository == 'szehnder/photosquirrel2'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ff7f6a3374ce205788da40198ec918bd5d67aea7 # 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Read today's rows
+        run: cargo run --locked -q -p xtask -- release-stats --out "$RUNNER_TEMP/today.csv"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-stats-today
+          path: ${{ runner.temp }}/today.csv
+          retention-days: 3
+
+  publish:
+    name: Append to the stats branch
+    needs: collect
+    runs-on: ubuntu-24.04
+    # The only job with a write token. It builds nothing and compiles nothing.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-stats-today
+          path: ${{ runner.temp }}/today
+      - name: Append the rows
+        env:
+          TODAY: ${{ runner.temp }}/today/today.csv
+        run: |
+          set -euo pipefail
+          if ! git ls-remote --exit-code --heads origin stats >/dev/null 2>&1; then
+            echo "::notice::The stats branch does not exist yet, so nothing is pushed. Owner task 2.5 of update-telemetry creates it (docs/releasing.md, Adoption from GitHub's public data)."
+            exit 0
+          fi
+          git fetch --depth=1 origin stats
+          git checkout -B stats FETCH_HEAD
+          if [ ! -f release-stats.csv ]; then
+            cp "$TODAY" release-stats.csv
+          else
+            grep -v '^#' "$TODAY" | grep -v '^date,' >> release-stats.csv || true
+          fi
+          git config user.name "release-stats"
+          git config user.email "release-stats@users.noreply.github.com"
+          git add release-stats.csv
+          if git diff --cached --quiet; then
+            echo "Nothing new to record."
+            exit 0
+          fi
+          git commit -m "Release download counts $(date -u +%F)"
+          git push origin stats

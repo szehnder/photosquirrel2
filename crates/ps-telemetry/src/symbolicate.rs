@@ -56,9 +56,15 @@ pub fn symbolicate(report: &CrashReport, symbols: &Path) -> Result<Vec<String>, 
     let anchor = parse_anchor(&nm).ok_or(SymbolError::NoAnchor)?;
     let mut out = Vec::new();
     for (i, frame) in report.stack.iter().enumerate() {
-        let line = match (frame.module, frame.offset.as_ref().and_then(|o| parse_offset(o.as_str()))) {
+        let line = match (
+            frame.module,
+            frame.offset.as_ref().and_then(|o| parse_offset(o.as_str())),
+        ) {
             (Module::Photosquirrel, Some(delta)) => {
-                let addr = anchor.wrapping_add_signed(delta);
+                // A return address points after its call: look up the call itself (all frames but the first).
+                let addr = anchor
+                    .wrapping_add_signed(delta)
+                    .wrapping_sub(u64::from(i > 0));
                 let text = run(
                     "addr2line",
                     &["-e", &file, "-f", "-C", "-i", "-p", &format!("0x{addr:x}")],

@@ -27,7 +27,7 @@ The application SHALL hold the telemetry address as one named constant. While it
 - **THEN** no event is queued, no request was made, and the Privacy group says reports cannot be sent yet in this version
 
 ### Requirement: Health-report question asked once and separately
-The application SHALL ask the health-report question at most once, as a card of its own. The card SHALL NOT appear in onboarding, nor in a session in which the update question was shown, nor before the update question is answered. Neither answer SHALL be preselected or focused. "Share anonymous reports" SHALL set health reports on and "No thanks" off. Closing the card without an answer SHALL set off.
+The application SHALL ask the health-report question at most once, as a card of its own. The card SHALL NOT appear in onboarding, nor in a session in which the update question was shown, nor before the update question is answered. Neither answer SHALL be preselected or focused. "Share anonymous reports" SHALL set health reports on and "No thanks" off. Closing the card without an answer SHALL set off. The card SHALL be shown only when reports can be sent.
 
 #### Scenario: Not asked on first launch
 - **WHEN** the application starts on an empty data directory and the user answers the update question
@@ -36,6 +36,10 @@ The application SHALL ask the health-report question at most once, as a card of 
 #### Scenario: Asked once at a later start with no default
 - **WHEN** the application is started again with the update question answered and health reports undecided
 - **THEN** the card is shown with neither button focused, and pressing Enter or Space without moving focus changes nothing
+
+#### Scenario: Not asked while reports cannot be sent
+- **WHEN** the application is started again with the update question answered, health reports undecided and no telemetry address in the build
+- **THEN** no card is shown and health reports stay undecided
 
 #### Scenario: Closing the card means no
 - **WHEN** the user closes the card without choosing and restarts the application

@@ -140,3 +140,10 @@ inherits = "release"
 inherits = "release"
 debug = false
 strip = "symbols"
+
+# `cargo xtask symbols` (ADR-0138): the dist settings with line tables and no stripping. Never packaged; its debug
+# information resolves the stack offsets of crash reports.
+[profile.dist-symbols]
+inherits = "dist"
+debug = "line-tables-only"
+strip = "none"

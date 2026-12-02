@@ -13,7 +13,8 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ps_model::settings::{
-    ExportProfile, MotionSetting, Settings, ThemeSetting, UpdateChannel, UpdateMode,
+    CrashReports, ExportProfile, HealthReports, MotionSetting, Settings, ThemeSetting,
+    UpdateChannel, UpdateMode,
 };
 use ui_theme::Tokens;
 
@@ -128,6 +129,16 @@ const MOTIONS: &[&str] = &["Match system", "Reduce", "Full"];
 const PROFILES: &[&str] = &["Apple Photos", "Google Photos", "Lightroom"];
 const UPDATE_MODES: &[&str] = &["Automatic", "Tell me", "Off"];
 const UPDATE_CHANNELS: &[&str] = &["Stable", "Beta"];
+const CRASH_CHOICES: &[&str] = &["Off", "Ask me each time", "Always send"];
+
+/// Words that find a setting besides its name (the search matches names only otherwise).
+fn keywords(key: &str) -> &'static str {
+    if key.starts_with("telemetry.") {
+        "privacy telemetry reports health crash anonymous"
+    } else {
+        ""
+    }
+}
 
 /// The setting whose choice of Beta asks first (spec "Update channel choice").
 const CHANNEL_KEY: &str = "updates.channel";
@@ -188,6 +199,35 @@ pub fn definitions() -> Vec<SettingDef> {
                 options: UPDATE_CHANNELS,
                 get: |s| index_of(&UpdateChannel::CHOICES, s.updates.channel),
                 set: |s, i| s.updates.set_channel(UpdateChannel::CHOICES[i]),
+            },
+        },
+        SettingDef {
+            key: "telemetry.health_reports",
+            section: General,
+            name: "Share anonymous health reports",
+            description: "Version, operating system and whether updates worked. At most once a day. No ID, no \
+                          file names, no photos.",
+            control: Control::Toggle {
+                get: |s| s.telemetry.health_reports == HealthReports::On,
+                set: |s, on| {
+                    s.telemetry.set_health(if on {
+                        HealthReports::On
+                    } else {
+                        HealthReports::Off
+                    })
+                },
+            },
+        },
+        SettingDef {
+            key: "telemetry.crash_reports",
+            section: General,
+            name: "Crash reports",
+            description: "Off sends nothing. Ask shows each report in full before anything is sent. A report \
+                          never holds a message, a file name or a path.",
+            control: Control::Choice {
+                options: CRASH_CHOICES,
+                get: |s| index_of(&CrashReports::CHOICES, s.telemetry.crash_reports),
+                set: |s, i| s.telemetry.set_crash(CrashReports::CHOICES[i]),
             },
         },
         SettingDef {
@@ -482,7 +522,11 @@ pub fn definitions() -> Vec<SettingDef> {
 pub fn filter<'a>(defs: &'a [SettingDef], query: &str) -> Vec<&'a SettingDef> {
     let q = query.trim().to_lowercase();
     defs.iter()
-        .filter(|d| q.is_empty() || d.name.to_lowercase().contains(&q))
+        .filter(|d| {
+            q.is_empty()
+                || d.name.to_lowercase().contains(&q)
+                || keywords(d.key).contains(q.as_str())
+        })
         .collect()
 }
 
@@ -543,6 +587,9 @@ impl SettingsWindow {
             }
         }
         subscriptions.push(cx.observe_global::<AppSettings>(|_, cx| cx.notify()));
+        if let Some(telemetry) = crate::telemetry_ui::TelemetryHub::model(cx) {
+            subscriptions.push(cx.observe(&telemetry, |_, _, cx| cx.notify()));
+        }
         if let Some(updates) = crate::updates_ui::UpdateHub::model(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
@@ -932,11 +979,23 @@ impl Render for SettingsWindow {
             if self.section == Section::Ai {
                 body = body.child(self.ai_panel.clone());
             }
-            for def in &visible {
+            for def in visible.iter().filter(|d| !d.key.starts_with("telemetry.")) {
                 body = body.child(self.render_item(def, cx));
             }
             if self.section == Section::General {
                 body = body.children(crate::updates_ui::settings_group(cx));
+                // The Privacy group: its two settings, then what is true now and "See exactly what is sent".
+                body = body.child(
+                    div()
+                        .id("settings-privacy-group")
+                        .test_support()
+                        .pt(Tokens::space(4.0))
+                        .child(eyebrow("Privacy", cx)),
+                );
+                for def in visible.iter().filter(|d| d.key.starts_with("telemetry.")) {
+                    body = body.child(self.render_item(def, cx));
+                }
+                body = body.children(crate::telemetry_ui::privacy_status(cx));
             }
         }
 

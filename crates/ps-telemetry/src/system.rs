@@ -148,7 +148,10 @@ mod tests {
         assert_eq!(d, Distribution::Other);
         assert!(v.is_none(), "no version string from os-release");
         let (d, v) = parse_os_release("ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n");
-        assert_eq!((d, v.unwrap().as_str().to_owned()), (Distribution::Ubuntu, "24.04".into()));
+        assert_eq!(
+            (d, v.unwrap().as_str().to_owned()),
+            (Distribution::Ubuntu, "24.04".into())
+        );
         let (d, v) = parse_os_release("ID=arch\n");
         assert_eq!(d, Distribution::Arch);
         assert!(v.is_none(), "rolling releases have no version");
@@ -176,7 +179,10 @@ mod tests {
 
     #[test]
     fn the_environment_forces_reports_off() {
-        assert_eq!(forced_off_by(Some("0"), None), Some("PHOTOSQUIRREL_TELEMETRY"));
+        assert_eq!(
+            forced_off_by(Some("0"), None),
+            Some("PHOTOSQUIRREL_TELEMETRY")
+        );
         assert_eq!(forced_off_by(None, Some("1")), Some("DO_NOT_TRACK"));
         assert_eq!(forced_off_by(Some("1"), Some("0")), None);
         assert_eq!(forced_off_by(None, None), None);

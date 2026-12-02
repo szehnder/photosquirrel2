@@ -36,6 +36,7 @@ pub mod settings_ai;
 pub mod settings_window;
 pub mod shell;
 pub mod startup;
+pub mod telemetry_ui;
 pub mod updates_ui;
 pub mod views;
 pub mod widgets;

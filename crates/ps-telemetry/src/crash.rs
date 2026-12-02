@@ -85,10 +85,9 @@ pub fn rewrite_location(file: &str, line: u32, column: u32) -> Option<Location> 
     } else if let Some((_, rest)) = file.split_once("/registry/src/") {
         // Skip the index folder (`index.crates.io-<hash>`).
         rest.split_once('/')?.1.to_owned()
-    } else if let Some(rest) = file.strip_prefix("/rustc/") {
-        format!("rustc/{}", rest.split_once('/')?.1)
     } else {
-        return None;
+        let rest = file.strip_prefix("/rustc/")?;
+        format!("rustc/{}", rest.split_once('/')?.1)
     };
     Location::new(&format!("{path}:{line}:{column}"))
 }

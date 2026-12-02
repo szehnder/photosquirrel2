@@ -615,9 +615,13 @@ impl HealthReports {
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        [HealthReports::Undecided, HealthReports::On, HealthReports::Off]
-            .into_iter()
-            .find(|c| c.id() == id)
+        [
+            HealthReports::Undecided,
+            HealthReports::On,
+            HealthReports::Off,
+        ]
+        .into_iter()
+        .find(|c| c.id() == id)
     }
 }
 

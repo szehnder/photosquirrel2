@@ -46,7 +46,9 @@ pub enum UpdateError {
 
 /// Why an update step failed, as one short closed code (spec `telemetry` "Closed reason classes"). Never carries
 /// text: a class is all that may leave the machine about a failure, and only after an opt-in (ADR-0130).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasonClass {
     Network,

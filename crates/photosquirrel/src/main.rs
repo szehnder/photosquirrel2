@@ -171,6 +171,18 @@ fn main() {
         updates::update_now(updates.as_ref());
     }
     let trial = updates.as_ref().is_some_and(|u| u.trial);
+    // Opt-in reports (ADR-0130): built here, in the desktop app only. It records and sends nothing unless this is
+    // a release build, the user opted in and the build has a collector address (none in this version).
+    let telemetry =
+        ps_service::telemetry::TelemetryService::new(ps_service::telemetry::Config::this_build(
+            ps_service::updates::this_installation(),
+            ps_service::updates::UpdateDir::for_user(),
+            ps_service::updates::now_secs(),
+        ));
+    telemetry.install_crash_hook();
+    if let Some(u) = &updates {
+        telemetry.follow(&u.service);
+    }
     let settings = SettingsStore::resolve(args.config_dir.as_deref(), args.data_dir.as_deref());
     let saved_window = data_dir
         .as_deref()
@@ -251,6 +263,7 @@ fn main() {
                 cx,
             );
             ui_workspace::motion::watch_os_preference(cx);
+            ui_workspace::telemetry_ui::install(telemetry.clone(), cx);
             if let Some(u) = &updates {
                 if let Some(lib) = &library {
                     u.service
@@ -393,6 +406,7 @@ fn open_main_window(
         window.on_next_frame(move |window, cx| {
             log::info!("first frame rendered");
             ui_workspace::startup::StartupGrace::end(cx);
+            ui_workspace::telemetry_ui::first_frame(cx);
             if let Some(t) = cx.try_global::<TrialPending>() {
                 let (dir, library, warm) = (t.dir.clone(), t.library.clone(), t.warm.clone());
                 cx.remove_global::<TrialPending>();

@@ -13,6 +13,13 @@ Every package contains the desktop app (`photosquirrel`), the headless CLI (`pho
 notices of the open-source components they include (`THIRD-PARTY-LICENSES`). Each file has a
 `.sha256` beside it; check it with `sha256sum -c <file>.sha256` (on macOS, `shasum -a 256 -c`).
 
+### Privacy
+
+PhotoSquirrel sends nothing about you or your photos. Anonymous health reports and crash reports exist, and each is
+**off unless you turn it on** (Settings > General > Privacy). Each report is shown word for word before and after
+it is sent, contains no ID, name, path or anything about your photos, and the full list of what it can hold is in
+[docs/telemetry.md](https://github.com/szehnder/photosquirrel2/blob/main/docs/telemetry.md).
+
 ### HEIC and AVIF photos
 
 PhotoSquirrel decodes HEIC/HEIF (iPhone photos) with your system's own decoder and ships no HEVC decoder of its

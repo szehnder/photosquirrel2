@@ -15,6 +15,8 @@ sha2.workspace = true
 semver = "1"
 # The update manifest (ADR-0125): its format and verification come from ps-update; minisign signs it.
 ps-update.workspace = true
+# `symbolicate` reads crash reports with the same schema code the app writes them with (ADR-0137, ADR-0138).
+ps-telemetry.workspace = true
 minisign = "0.10"
 minisign-verify = "0.3"
 # The layering check parses sources (imports, `#[cfg(test)]` items) and scans their tokens (ADR-0062).

@@ -22,16 +22,21 @@ impl Endpoint {
     ///
     /// - A loopback override (`http://127.0.0.1:<port>`, any build) wins; any other override is refused.
     /// - Otherwise only a release build uses `built_in`, and only when it is set (an `https://` address).
-    pub fn resolve(release_build: bool, built_in: &str, override_env: Option<&str>) -> Option<Self> {
+    pub fn resolve(
+        release_build: bool,
+        built_in: &str,
+        override_env: Option<&str>,
+    ) -> Option<Self> {
         if let Some(over) = override_env.filter(|o| !o.is_empty()) {
             return is_loopback(over).then(|| Self {
                 base: over.trim_end_matches('/').to_owned(),
             });
         }
-        (release_build && built_in.starts_with("https://") && !built_in.contains(['?', '#']))
-            .then(|| Self {
+        (release_build && built_in.starts_with("https://") && !built_in.contains(['?', '#'])).then(
+            || Self {
                 base: built_in.trim_end_matches('/').to_owned(),
-            })
+            },
+        )
     }
 
     /// The endpoint of this process: the built-in address and the override from the environment.
@@ -159,6 +164,10 @@ mod tests {
 
     #[test]
     fn this_version_has_no_address() {
-        assert_eq!(crate::BUILT_IN_ENDPOINT, "", "the owner binds a hostname later");
+        assert_eq!(
+            crate::BUILT_IN_ENDPOINT,
+            "",
+            "the owner binds a hostname later"
+        );
     }
 }

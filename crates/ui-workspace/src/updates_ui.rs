@@ -382,7 +382,7 @@ impl Shell {
     }
 }
 
-fn frame(
+pub(crate) fn frame(
     id: &'static str,
     icon: IconName,
     urgent: bool,
@@ -419,7 +419,7 @@ fn frame(
         .into_any_element()
 }
 
-fn texts(title_id: &'static str, title: String, body: Option<String>, cx: &App) -> Div {
+pub(crate) fn texts(title_id: &'static str, title: String, body: Option<String>, cx: &App) -> Div {
     let colors = *ui_theme::colors(cx);
     v_flex()
         .flex_1()
@@ -444,7 +444,7 @@ fn texts(title_id: &'static str, title: String, body: Option<String>, cx: &App) 
         }))
 }
 
-fn close(id: &'static str, on_click: kit::ClickHandler, cx: &App) -> AnyElement {
+pub(crate) fn close(id: &'static str, on_click: kit::ClickHandler, cx: &App) -> AnyElement {
     let colors = *ui_theme::colors(cx);
     div()
         .id(id)

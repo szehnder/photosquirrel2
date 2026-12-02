@@ -357,3 +357,44 @@ pub fn idle_minutes(cx: &mut VisualTestContext, n: u32) {
         cx.run_until_parked();
     }
 }
+
+/// The app's telemetry service over a recording transport (call after `init_app`, before `open`).
+pub struct Telemetry {
+    pub _tmp: tempfile::TempDir,
+    pub root: PathBuf,
+    pub recorder: Arc<ps_service::telemetry::testing::Recorder>,
+    pub service: ps_service::telemetry::TelemetryService,
+}
+
+impl Telemetry {
+    /// Every `POST` the transport saw, as (url, body).
+    pub fn posts(&self) -> Vec<(String, String)> {
+        self.recorder.posts.lock().unwrap().clone()
+    }
+
+    /// The telemetry folder, if anything was stored in it.
+    pub fn stored(&self) -> bool {
+        self.root.join("telemetry").exists()
+    }
+}
+
+pub fn telemetry(cx: &mut TestAppContext, with_address: bool) -> Telemetry {
+    use ps_service::telemetry::{TelemetryService, testing};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let recorder = Arc::new(testing::Recorder::default());
+    let service = TelemetryService::new(testing::config(
+        &root,
+        recorder.clone(),
+        "0.5.1",
+        with_address,
+    ));
+    let s = service.clone();
+    cx.update(|cx| ui_workspace::telemetry_ui::install(s, cx));
+    Telemetry {
+        _tmp: tmp,
+        root,
+        recorder,
+        service,
+    }
+}

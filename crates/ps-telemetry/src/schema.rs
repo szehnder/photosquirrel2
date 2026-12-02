@@ -369,9 +369,7 @@ impl Event {
             Event::UpdateDownload { result, reason, .. } => {
                 (*result == DownloadResult::Failed, reason)
             }
-            Event::UpdateInstall { result, reason, .. } => {
-                (*result != InstallResult::Ok, reason)
-            }
+            Event::UpdateInstall { result, reason, .. } => (*result != InstallResult::Ok, reason),
         };
         if failed == reason.is_some() {
             Ok(())
@@ -431,7 +429,9 @@ impl Report {
         {
             Ok(())
         } else {
-            Err(SchemaError::Rule("an event day is outside the accepted window"))
+            Err(SchemaError::Rule(
+                "an event day is outside the accepted window",
+            ))
         }
     }
 }

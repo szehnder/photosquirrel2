@@ -271,6 +271,58 @@ protects them too (they never see it). The first release with rollouts cannot be
 those versions); the first ramped release is the one after it, and only for copies already on the first. Leave a week
 or two between them.
 
+## Telemetry collector and symbols (ADR-0130, ADR-0137, ADR-0138)
+
+The app can send opt-in anonymous reports to a collector (`collector/`, a Cloudflare Worker). **No hostname exists
+yet**: `ps_telemetry::BUILT_IN_ENDPOINT` is empty, so no released version sends or records anything until you
+set it. Everything below is the owner's, and nothing in the repository does it for you.
+
+### One-time set-up (owner tasks 1.4 and 6.4)
+
+1. Create a Cloudflare account (free plan) and choose the hostname, for example `telemetry.<your domain>`, with the
+   domain's DNS on Cloudflare. Record it in `openspec/changes/update-telemetry/design.md`.
+2. From `collector/`: `npx wrangler d1 create photosquirrel-telemetry`, put the printed `database_id` into
+   `collector/wrangler.jsonc`, then `npx wrangler d1 migrations apply DATABASE --remote`.
+3. In the Cloudflare dashboard, confirm **Workers Logs are off** for the Worker (new Workers have them on by
+   default; the config sets `observability.enabled = false`, whose effect Cloudflare's page does not state) and that
+   no Logpush job exists. Add a rate-limiting rule per IP (the free plan has one rule).
+4. In GitHub: create the environment `telemetry-collector` (required reviewers, deployment only from tags) with the
+   secrets `CLOUDFLARE_API_TOKEN` (the "Edit Cloudflare Workers" template, scoped to the one account; D1 edit is
+   needed for migrations) and `CLOUDFLARE_ACCOUNT_ID`. Tag a release: the `Telemetry collector deploy` workflow
+   runs the tests, applies the migrations and deploys. It skips with a notice while the token is empty.
+5. Bind the hostname to the Worker (a custom domain or route in the dashboard), then check:
+   `curl -i -X POST https://<hostname>/v1/report -H 'content-type: application/json' --data @collector/fixtures/valid/report-active-day.json`
+   answers `204` (use a recent `day`), and the same with an extra field answers `400`.
+6. Set `BUILT_IN_ENDPOINT` to `"https://<hostname>"` (no path), update `docs/telemetry.md` and the README, ship.
+
+### Retiring or moving it
+
+Set the Worker variable `RETIRED=1` (`npx wrangler secret put RETIRED` or a dashboard variable): every `POST` is then
+answered `410` and installed apps stop sending until a newer version. To move, point the hostname elsewhere: no
+client release is needed.
+
+### Reading the counts
+
+`cargo xtask telemetry-report --out <csv>` reads the `counts` table through Cloudflare's API with
+`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_D1_DATABASE_ID` from your environment (never a file in
+the repository). Or use `npx wrangler d1 execute DATABASE --remote --command 'select * from counts order by day desc limit 100'`.
+
+### Adoption from GitHub's public data (stage 0)
+
+`cargo xtask release-stats --out release-stats.csv` appends one dated row per release asset;
+`cargo xtask release-stats --summary release-stats.csv` prints totals per package kind. The scheduled workflow
+`stats.yml` does it daily and pushes to the orphan branch `stats`; it does nothing until you create that branch:
+`git switch --orphan stats && git commit --allow-empty -m "stats branch" && git push origin stats`, then protect
+`main` from the workflow's token. A download is not an installation.
+
+### Symbol files (crash reports)
+
+Packages stay stripped. `cargo xtask symbols --out target/symbols` builds the `dist-symbols` profile (the `dist`
+settings with line tables, not stripped) and keeps the debug information of `photosquirrel` per version and platform.
+Keep those files with the release records. `cargo xtask symbolicate <crash.json> --symbols <file>` resolves a stack
+with `nm` and `addr2line`. Check once per release that a known panic location resolves (the symbols build must
+reproduce the packaged code: same commit and flags except debug information).
+
 ## Withdrawing a release
 
 Unsure whether a release is bad: **pause** it (Rollout above) while you look. To stop offering a bad release:

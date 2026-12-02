@@ -585,6 +585,7 @@ pub(crate) fn body(
     };
     let banner = banner(shell, cx);
     let update_banner = crate::updates_ui::banner(shell, cx);
+    let telemetry_banner = crate::telemetry_ui::banner(shell, cx);
     let inspector = shell
         .inspector_visible()
         .then(|| shell.inspector_view(window, cx));
@@ -614,6 +615,7 @@ pub(crate) fn body(
                 .bg(colors.background)
                 .children(banner)
                 .children(update_banner)
+                .children(telemetry_banner)
                 .child(div().flex_1().min_h_0().child(center)),
         )
         .when_some(inspector, |d, inspector| {
@@ -775,6 +777,7 @@ pub(crate) fn overlay(
         Overlay::Settings(s) => s.clone().into_any_element(),
         Overlay::PreviewHelp(d) => d.clone().into_any_element(),
         Overlay::WhatsNew(d) => d.clone().into_any_element(),
+        Overlay::Sent(d) => d.clone().into_any_element(),
     };
     let fade = Duration::from_millis(Motion::Normal.nominal_millis());
     let reduce = cx.reduce_motion();

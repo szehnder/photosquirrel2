@@ -5,9 +5,11 @@ mod doctor;
 mod layering;
 mod macos_signing;
 mod package;
+mod release_stats;
 mod rollout;
 mod screenshot;
 mod spec_coverage;
+mod telemetry_report;
 mod timing;
 mod tokens;
 mod update_manifest;
@@ -134,6 +136,41 @@ enum Cmd {
         /// The time to evaluate the schedule at, RFC 3339 `...Z` (default: now).
         #[arg(long, value_name = "TIME")]
         now: Option<String>,
+    },
+    /// Adoption from GitHub's public release data: append one dated row per asset to a CSV (`--out`), or print
+    /// totals from it (`--summary`). Needs nothing from any installation (spec `telemetry`, stage 0).
+    ReleaseStats {
+        /// The report file (created with its limits header when new; written atomically).
+        #[arg(long, value_name = "CSV")]
+        out: PathBuf,
+        /// Print per-release totals from the file instead of reading GitHub.
+        #[arg(long)]
+        summary: bool,
+        /// Read this recorded GitHub `releases` answer instead of asking GitHub (tests, offline).
+        #[arg(long, value_name = "FILE")]
+        releases_json: Option<PathBuf>,
+        /// The date to record, `YYYY-MM-DD` (default: today, UTC).
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// The telemetry collector's daily counts as a CSV, through Cloudflare's API (token from the environment).
+    TelemetryReport {
+        #[arg(long, value_name = "CSV")]
+        out: PathBuf,
+        /// Read this recorded API answer instead of asking Cloudflare (tests, offline).
+        #[arg(long, value_name = "FILE")]
+        answer_json: Option<PathBuf>,
+    },
+    /// Build the `dist-symbols` profile and keep the debug information per version and platform (ADR-0138).
+    Symbols {
+        #[arg(long, default_value = "target/symbols")]
+        out: PathBuf,
+    },
+    /// Resolve a crash report's stack offsets with the symbol file of the same build (ADR-0138).
+    Symbolicate {
+        report: PathBuf,
+        #[arg(long)]
+        symbols: PathBuf,
     },
     /// Fetch and check the AppImage runtime's pinned source archives into a folder (the release attaches them).
     RuntimeSources {
@@ -271,6 +308,17 @@ fn main() -> Result<()> {
             team_id,
             out,
         } => macos_signing::run(&root, &signed, &unsigned_app, &team_id, &out),
+        Cmd::ReleaseStats {
+            out,
+            summary,
+            releases_json,
+            date,
+        } => release_stats::run(&out, summary, releases_json.as_deref(), date.as_deref()),
+        Cmd::TelemetryReport { out, answer_json } => {
+            telemetry_report::run(&out, answer_json.as_deref())
+        }
+        Cmd::Symbols { out } => telemetry_report::symbols(&root, &out),
+        Cmd::Symbolicate { report, symbols } => telemetry_report::symbolicate(&report, &symbols),
         Cmd::Layering => layering::check(&root),
         Cmd::Tokens => tokens::check(&root),
         Cmd::SpecCoverage { enforce } => spec_coverage::run(&root, enforce),

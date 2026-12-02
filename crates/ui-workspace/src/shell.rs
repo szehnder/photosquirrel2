@@ -55,6 +55,8 @@ pub(crate) enum Overlay {
     PreviewHelp(Entity<crate::views::preview_help::PreviewHelpDialog>),
     /// What's new: the release notes of an offered update (spec `app-updates`, design D8).
     WhatsNew(Entity<crate::views::whats_new::WhatsNewDialog>),
+    /// "See exactly what is sent": the report waiting, the last ones sent and an example (spec `telemetry`).
+    Sent(Entity<crate::telemetry_ui::SentDialog>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,10 @@ impl Shell {
         if let Some(updates) = crate::updates_ui::UpdateHub::model(cx) {
             this._subscriptions
                 .push(cx.observe(&updates, |_, _, cx| cx.notify()));
+        }
+        if let Some(telemetry) = crate::telemetry_ui::TelemetryHub::model(cx) {
+            this._subscriptions
+                .push(cx.observe(&telemetry, |_, _, cx| cx.notify()));
         }
         if let Some(recovery) = AppSettings::recovery(cx).cloned() {
             this.show_toast(
@@ -882,6 +888,34 @@ impl Shell {
         self.overlay = Some(Overlay::PreviewHelp(dialog.clone()));
         cx.notify();
         dialog
+    }
+
+    /// The open "See exactly what is sent" dialog.
+    pub fn sent_dialog(&self) -> Option<&Entity<crate::telemetry_ui::SentDialog>> {
+        match &self.overlay {
+            Some(Overlay::Sent(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Open "See exactly what is sent". Reads its files on a background executor; makes no request.
+    pub fn open_sent_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        use crate::telemetry_ui::{SentDialog, SentEvent, TelemetryHub};
+        let Some(model) = TelemetryHub::model(cx) else {
+            return;
+        };
+        let dialog = cx.new(|cx| SentDialog::new(model, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, e: &SentEvent, window, cx| match e {
+                SentEvent::Close => this.close_overlay(window, cx),
+            },
+        ));
+        let f = dialog.read(cx).focus_handle().clone();
+        window.focus(&f, cx);
+        self.overlay = Some(Overlay::Sent(dialog));
+        cx.notify();
     }
 
     /// The open What's new dialog.

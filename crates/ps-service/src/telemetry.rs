@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex};
 use ps_model::settings::{CrashReports, HealthReports, UpdateMode};
 use ps_telemetry::crash;
 use ps_telemetry::schema::{
-    self, CheckResult, Day, DownloadResult, Event, InstallResult, Reason, Report, UpdateModeId, Version,
+    self, CheckResult, Day, DownloadResult, Event, InstallResult, Reason, Report, UpdateModeId,
+    Version,
 };
 use ps_telemetry::send::{Endpoint, Http, Transport};
-use ps_telemetry::store::{self, Sent, TelemetryDir};
 pub use ps_telemetry::store::SENT_KEPT;
+use ps_telemetry::store::{self, Sent, TelemetryDir};
 use ps_update::UpdateState;
 use ps_update::state::FailureReason;
 
@@ -226,20 +227,30 @@ impl TelemetryService {
     /// The user's choices changed (or were just read). Turning health reports off deletes the queue at once and
     /// sends nothing; turning crash reports off deletes stored crash reports and stops the capture.
     pub fn set_choices(&self, health: HealthReports, crash_choice: CrashReports) {
-        let was_on = self.recording();
-        self.shared.health.store(health_code(health), Ordering::SeqCst);
-        self.shared.crash.store(crash_code(crash_choice), Ordering::SeqCst);
+        self.set_choices_atomic(health, crash_choice);
         let _guard = self.lock();
         if let Some(dir) = &self.shared.cfg.dir {
-            if !self.recording() && (was_on || health != HealthReports::On) && dir.exists() {
-                if let Err(e) = store::purge_queue(dir) {
-                    log::warn!("telemetry queue not removed: {e}");
-                }
+            if !self.recording()
+                && dir.queue_file().exists()
+                && let Err(e) = store::purge_queue(dir)
+            {
+                log::warn!("telemetry queue not removed: {e}");
             }
-            if !self.crash_active() {
+            if !self.crash_active() && dir.crash_dir().exists() {
                 crash::purge(dir);
             }
         }
+    }
+
+    /// The choices take effect now, without touching a file (the UI thread may call this); the files that must
+    /// go follow in [`TelemetryService::set_choices`].
+    pub fn set_choices_atomic(&self, health: HealthReports, crash_choice: CrashReports) {
+        self.shared
+            .health
+            .store(health_code(health), Ordering::SeqCst);
+        self.shared
+            .crash
+            .store(crash_code(crash_choice), Ordering::SeqCst);
         crash::set_enabled(self.crash_active());
     }
 
@@ -255,10 +266,11 @@ impl TelemetryService {
     /// on). Call once, early.
     pub fn install_crash_hook(&self) {
         let c = &self.shared.cfg;
-        if let (Some(dir), Some(system), Some(app)) = (c.dir.clone(), c.system.clone(), self.app()) {
-            if c.release_build {
-                crash::install_hook(dir, system, app);
-            }
+        if c.release_build
+            && let (Some(dir), Some(system), Some(app)) =
+                (c.dir.clone(), c.system.clone(), self.app())
+        {
+            crash::install_hook(dir, system, app);
         }
     }
 
@@ -335,7 +347,12 @@ impl TelemetryService {
     }
 
     /// The install outcomes of this start that were not recorded yet, with their keys.
-    fn install_outcomes(&self, state: &UpdateState, now: i64, seen: &store::State) -> Vec<(String, Event)> {
+    fn install_outcomes(
+        &self,
+        state: &UpdateState,
+        now: i64,
+        seen: &store::State,
+    ) -> Vec<(String, Event)> {
         let c = &self.shared.cfg;
         let Some(app) = self.app() else {
             return Vec::new();
@@ -349,7 +366,11 @@ impl TelemetryService {
                 out.push((key, event));
             }
         };
-        if let Some(t) = state.trial.as_ref().filter(|t| t.ok && t.version == installed) {
+        if let Some(t) = state
+            .trial
+            .as_ref()
+            .filter(|t| t.ok && t.version == installed)
+        {
             let previous = state.kept.as_ref().and_then(|k| version(&k.version));
             push(
                 format!("ok:{}", t.version),
@@ -367,16 +388,16 @@ impl TelemetryService {
             let key = format!("fail:{}:{}", f.at, f.version);
             let event = match f.reason {
                 // The restored version reports the rollback.
-                FailureReason::Start if f.current == installed => version(&f.version).map(|target| {
-                    Event::UpdateInstall {
+                FailureReason::Start if f.current == installed => {
+                    version(&f.version).map(|target| Event::UpdateInstall {
                         day: day.clone(),
                         app: app.clone(),
                         previous: app.clone(),
                         target,
                         result: InstallResult::RolledBack,
                         reason: Some(Reason::StartFailed),
-                    }
-                }),
+                    })
+                }
                 // Kept despite failed starts: the version itself reports a failure.
                 FailureReason::StartKept if f.version == installed => Some(Event::UpdateInstall {
                     day: day.clone(),
@@ -386,16 +407,16 @@ impl TelemetryService {
                     result: InstallResult::Failed,
                     reason: Some(Reason::StartFailed),
                 }),
-                FailureReason::Install if f.current == installed => version(&f.version).map(|target| {
-                    Event::UpdateInstall {
+                FailureReason::Install if f.current == installed => {
+                    version(&f.version).map(|target| Event::UpdateInstall {
                         day: day.clone(),
                         app: app.clone(),
                         previous: app.clone(),
                         target,
                         result: InstallResult::Failed,
                         reason: Some(map_reason(f.class)),
-                    }
-                }),
+                    })
+                }
                 _ => None,
             };
             push(key, event);
@@ -501,21 +522,27 @@ impl TelemetryService {
         if !health_on && !crash_always {
             return;
         }
-        let (Some(dir), Some(endpoint), Some(system)) = (c.dir.clone(), c.endpoint.clone(), c.system.clone()) else {
+        let (Some(dir), Some(endpoint), Some(system)) =
+            (c.dir.clone(), c.endpoint.clone(), c.system.clone())
+        else {
             return;
         };
         let _guard = self.lock();
         let mut state = store::load_state(&dir);
-        let due = state
-            .last_attempt
-            .is_none_or(|at| now >= at + SEND_INTERVAL_S + i64::try_from(state.jitter_s).unwrap_or(0));
+        let due = state.last_attempt.is_none_or(|at| {
+            now >= at + SEND_INTERVAL_S + i64::try_from(state.jitter_s).unwrap_or(0)
+        });
         if !due || state.stopped_by.as_deref() == Some(c.app_version.as_str()) {
             return;
         }
         if health_on {
             let _ = store::prune(&dir, Self::today(now).epoch_days());
         }
-        let queued = if health_on { store::queue(&dir) } else { Vec::new() };
+        let queued = if health_on {
+            store::queue(&dir)
+        } else {
+            Vec::new()
+        };
         let crashes = if crash_always {
             crash::expire(&dir, now);
             crash::stored(&dir)
@@ -606,7 +633,10 @@ impl TelemetryService {
         if !self.crash_active() {
             return false;
         }
-        let (Some(dir), Some(endpoint)) = (self.shared.cfg.dir.clone(), self.shared.cfg.endpoint.clone()) else {
+        let (Some(dir), Some(endpoint)) = (
+            self.shared.cfg.dir.clone(),
+            self.shared.cfg.endpoint.clone(),
+        ) else {
             return false;
         };
         let _guard = self.lock();
@@ -650,7 +680,11 @@ impl TelemetryService {
             _ => (None, 0, Vec::new(), false),
         };
         let pending_crash = (self.crash_active() && self.crash() == CrashReports::Ask)
-            .then(|| c.dir.as_ref().and_then(|d| crash::stored(d).into_iter().next()))
+            .then(|| {
+                c.dir
+                    .as_ref()
+                    .and_then(|d| crash::stored(d).into_iter().next())
+            })
             .flatten()
             .map(|s| s.text);
         Snapshot {
@@ -670,9 +704,10 @@ impl TelemetryService {
     /// An example report from this installation's real system values: what a day of reporting looks like.
     pub fn example(&self, update_mode: UpdateMode, now: i64) -> String {
         let c = &self.shared.cfg;
-        let system = c.system.clone().unwrap_or_else(|| {
-            ps_telemetry::system::probe(schema::Kind::Appimage)
-        });
+        let system = c
+            .system
+            .clone()
+            .unwrap_or_else(|| ps_telemetry::system::probe(schema::Kind::Appimage));
         let (Some(app), day) = (self.app(), Self::today(now)) else {
             return String::new();
         };
@@ -700,9 +735,7 @@ impl TelemetryService {
                 Some("Reports can't be sent yet in this version, so nothing is recorded.".into())
             }
             Availability::ForcedOff(var) => Some(format!("Switched off by your system ({var})")),
-            Availability::DeveloperBuild => {
-                Some("Developer builds never send reports.".into())
-            }
+            Availability::DeveloperBuild => Some("Developer builds never send reports.".into()),
         }
     }
 }
@@ -728,3 +761,96 @@ fn jitter() -> u64 {
 
 /// The telemetry folder of this user, for tests that point the service elsewhere.
 pub use ps_telemetry::store::TelemetryDir as Dir;
+
+/// Test support (headless UI tests and the service's own): a recording transport and a ready configuration.
+/// It opens no socket and never names a real host.
+pub mod testing {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use ps_telemetry::schema::{Arch, Distribution, Family, Kind, Os, OsVersion, System};
+    use ps_telemetry::send::{Endpoint, SendError, Transport};
+    use ps_telemetry::store::TelemetryDir;
+
+    use super::Config;
+    use crate::updates::{Installation, Kind as InstallKind, UpdateDir};
+
+    /// Records every `POST` as (url, body) and answers 204.
+    #[derive(Default)]
+    pub struct Recorder {
+        pub posts: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Transport for Recorder {
+        fn post(&self, url: &str, body: &str) -> Result<u16, SendError> {
+            self.posts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((url.to_owned(), body.to_owned()));
+            Ok(204)
+        }
+    }
+
+    /// The reserved test host reports go to in headless tests (it does not exist).
+    pub const TEST_HOST: &str = "https://telemetry.example.test";
+
+    /// A release-build configuration under `root`, with an address (`with_address`) or without one.
+    pub fn config(
+        root: &Path,
+        recorder: Arc<Recorder>,
+        app_version: &str,
+        with_address: bool,
+    ) -> Config {
+        Config {
+            release_build: true,
+            system: Some(System {
+                os: Os {
+                    family: Family::Linux,
+                    distribution: Some(Distribution::Ubuntu),
+                    version: OsVersion::new("24.04"),
+                },
+                arch: Arch::X86_64,
+                kind: Kind::Appimage,
+            }),
+            endpoint: with_address.then(|| Endpoint::for_tests(TEST_HOST)),
+            forced_off: None,
+            dir: Some(TelemetryDir::at(root.join("telemetry"))),
+            update_dir: Some(UpdateDir::at(root.join("updates"))),
+            installation: Some(Installation {
+                kind: InstallKind::AppImage,
+                location: root.join("PhotoSquirrel.AppImage"),
+                cannot_install: None,
+            }),
+            transport: recorder,
+            app_version: app_version.to_owned(),
+            started_at: crate::updates::now_secs(),
+        }
+    }
+    /// Store a sample crash report under `root` (as a panic would) and return its exact text.
+    pub fn store_sample_crash(root: &Path, now: i64) -> String {
+        use ps_telemetry::crash;
+        use ps_telemetry::schema::{Frame, Module, Offset, Version};
+        let system = config(root, Arc::default(), "0.5.1", true)
+            .system
+            .expect("a system");
+        let report = crash::build_report(
+            &system,
+            &Version::new("0.5.1").expect("a version"),
+            Some("ps-scan-walk-1"),
+            Some(("crates/ps-scan/src/walk.rs", 212, 17)),
+            vec![
+                Frame {
+                    module: Module::Photosquirrel,
+                    offset: Offset::new("0x1a2b3c"),
+                },
+                Frame {
+                    module: Module::Other,
+                    offset: None,
+                },
+            ],
+        );
+        let dir = TelemetryDir::at(root.join("telemetry"));
+        let path = crash::store(&dir, &report, now).expect("stored");
+        std::fs::read_to_string(path).expect("read back")
+    }
+}

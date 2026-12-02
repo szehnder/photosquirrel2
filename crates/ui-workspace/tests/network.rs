@@ -134,3 +134,87 @@ fn scenario_app_shell_only_the_update_host_while_updates_are_on(cx: &mut TestApp
         );
     }
 }
+
+#[gpui_kit::test]
+fn scenario_app_shell_no_telemetry_host_without_the_opt_in(cx: &mut TestAppContext) {
+    use ps_model::settings::HealthReports;
+    let before = ui_workspace::net::inet_sockets(None);
+    let dirs = Dirs::new();
+    std::fs::create_dir_all(dirs.config()).unwrap();
+    std::fs::write(
+        dirs.store().path(),
+        "settings_version = 5\n[updates]\nmode = \"automatic\"\n",
+    )
+    .unwrap();
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    let updates = updates_recorded(cx);
+    let tel = telemetry(cx, true);
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    cx.update(|_, cx| ui_workspace::telemetry_ui::first_frame(cx));
+    // Undecided: 48 hours of app time.
+    idle_minutes(&mut cx, 48 * 60);
+    assert_eq!(
+        cx.update(|_, cx| ui_workspace::settings::AppSettings::get(cx)
+            .telemetry
+            .health_reports),
+        HealthReports::Undecided
+    );
+    // Off: another 48 hours.
+    cx.update(|_, cx| {
+        ui_workspace::settings::AppSettings::update(cx, |s| {
+            s.telemetry.set_health(HealthReports::Off)
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    idle_minutes(&mut cx, 48 * 60);
+    let requests = updates.recorded.lock().unwrap().clone();
+    assert!(!requests.is_empty(), "the update checks ran");
+    for url in &requests {
+        assert_eq!(
+            url,
+            ps_update::build::MANIFEST_URL,
+            "only the manifest address"
+        );
+    }
+    assert!(tel.posts().is_empty(), "none to the telemetry host");
+    assert!(!tel.stored());
+    assert_no_sockets(before);
+}
+
+#[gpui_kit::test]
+fn scenario_app_shell_only_the_telemetry_host_after_the_opt_in(cx: &mut TestAppContext) {
+    let dirs = Dirs::new();
+    std::fs::create_dir_all(dirs.config()).unwrap();
+    std::fs::write(
+        dirs.store().path(),
+        "settings_version = 5\n[updates]\nmode = \"off\"\n[telemetry]\nhealth_reports = \"on\"\n",
+    )
+    .unwrap();
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    let updates = updates_recorded(cx);
+    let tel = telemetry(cx, true);
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    cx.update(|_, cx| ui_workspace::telemetry_ui::first_frame(cx));
+    cx.run_until_parked();
+    for _ in 0..59 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    assert!(tel.posts().is_empty(), "nothing in the first 60 s");
+    idle_minutes(&mut cx, 10);
+    let posts = tel.posts();
+    assert!(!posts.is_empty(), "the daily report was sent");
+    for (url, _) in &posts {
+        assert_eq!(
+            url,
+            &format!("{}/v1/report", ps_service::telemetry::testing::TEST_HOST)
+        );
+    }
+    assert!(
+        updates.recorded.lock().unwrap().is_empty(),
+        "no update request"
+    );
+}
