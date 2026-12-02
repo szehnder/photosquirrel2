@@ -122,6 +122,10 @@ downloads per package kind and the daily manifest fetches.
   the release round trip, mirrors and bots also fetch it. Task 2.1 confirms (the GitHub docs do not say) that a fetch through
   `releases/latest/download/` raises the asset's `download_count`; if it does not, this signal does not exist and the
   report says so.
+  **Checked 2026-12-02 (task 2.1): probably counted, with a delay, not proven.** One fetch of
+  `releases/latest/download/update-manifest.json` (HTTP 200, 01:51 UTC) left the asset's `download_count` at 16 for
+  at least 20 minutes, and it read 17 at 02:29 UTC. Another installation's check may have caused that one, so the
+  check is consistent with counting but does not prove it; the report header says the signal is an upper bound.
 - `...macos-universal.app.tar.gz`: only the updater downloads it, so its count is "macOS self-updates that reached
   the download step" for that version.
 - AppImage, `-setup.exe`, `.deb`: first installs and updates mixed. `.dmg`, `.tar.gz`, `.zip`: manual downloads.
@@ -271,7 +275,7 @@ They are written atomically (write, then rename) by `ps-telemetry` only. They ar
 update folder, so the safety rule about user paths is not touched. `cargo xtask layering` lists the module in its
 file-operation allowlist the same way it lists `ps-update`'s.
 
-**Schedule.** The service shares `UpdateService`'s hourly background timer. A send is due when health reports are
+**Schedule.** The telemetry model ticks every minute of app time on the executor clock (as the update model does; built so, not on `UpdateService`'s thread). A send is due when health reports are
 on, the queue is not empty, at least 60 s have passed since start, and `now >= last_attempt + 24 h + jitter` (0-60
 min, drawn per attempt). The 24 hours count from the last *attempt*, not the last success, so a broken network never
 causes more than one request a day. Nothing is sent at quit.

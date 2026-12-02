@@ -968,6 +968,10 @@ impl Shell {
             "shell::OpenSettings" => {
                 self.open_settings(window, cx);
             }
+            // Dev only (docs/gpui-notes.md): "See exactly what is sent" in frame one, for screenshots.
+            "shell::OpenSentDialog" => {
+                self.open_sent_dialog(window, cx);
+            }
             "shell::OpenCommandPalette" => {
                 self.open_palette(window, cx);
             }

@@ -62,10 +62,13 @@ Written on 2026-11-10 as complete drafts (proposal, design, tasks, delta specs, 
 built. Each prefers free tiers and names what must be re-checked when it is picked up.
 - `windows-signing` (ADR-0129): Authenticode-signed Windows programs and installer, so SmartScreen stops warning;
   waits for the owner to choose and fund a signing route.
-- `update-telemetry` (ADR-0130): opt-in, anonymous update-health reports (and, separately, crash reports); stage 0
-  uses GitHub's download counts and needs no client change.
 - `staged-rollout` (ADR-0131): a gradual ramp and a beta channel for dark deploys, carried by the signed manifest,
   with no server.
+
+## Built, awaiting its gate review
+- `update-telemetry` (ADR-0130, 0137, 0138): opt-in anonymous health reports and crash reports, a counts-only collector,
+  and adoption from GitHub's public data. Owner tasks remain: the hostname and Cloudflare account (1.4, 6.4), the
+  `stats` branch (2.5), the wording (7.3), a real round trip per OS (8.3). Until a hostname is set, no build sends.
 
 ## Later (not v1; propose when needed)
 `justified-layout`, `video-perceptual-dedup`, `in-app-video-playback` (ADR-0134 says when), `face-clusters`,

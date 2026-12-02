@@ -102,6 +102,12 @@ pub fn install(service: TelemetryService, cx: &mut App) {
     })
     .detach();
     cx.set_global(TelemetryHub(model.clone()));
+    // Dev only (docs/gpui-notes.md): the first snapshot is read before frame one, so a scripted screenshot of the
+    // dialog shows its content. It reads a few small files, which is why the app never does it.
+    if std::env::var_os("PHOTOSQUIRREL_TELEMETRY_SYNC_SNAPSHOT").is_some() {
+        let snapshot = service.snapshot(AppSettings::get(cx).updates.mode, now_secs());
+        model.update(cx, |m, _| m.snapshot = Some(snapshot));
+    }
     model.update(cx, |m, cx| m.refresh(cx));
 }
 
@@ -415,8 +421,6 @@ pub(crate) fn privacy_status(cx: &App) -> Option<AnyElement> {
     let colors = *ui_theme::colors(cx);
     let now = m.now(cx);
     let health = AppSettings::get(cx).telemetry.health_reports;
-    let summary = "Version, operating system and whether updates worked. At most once a day. No ID, no file \
-                   names, no photos.";
     let (unavailable, last, stopped) = match &m.snapshot {
         Some(s) => (
             m.service.unavailable_text(),
@@ -467,7 +471,6 @@ pub(crate) fn privacy_status(cx: &App) -> Option<AnyElement> {
             .py(Tokens::space(3.0))
             .border_b_1()
             .border_color(colors.border)
-            .child(line("settings-privacy-summary", summary.into()))
             .child(line("settings-privacy-last", last))
             .children(unavailable.map(|t| line("settings-privacy-unavailable", t)))
             .when(stopped, |d| {
@@ -619,11 +622,16 @@ impl Render for SentDialog {
                     .child("Reading the report..."),
             );
         }
-        let where_to = match snapshot.as_ref().and_then(|s| s.address.clone()) {
-            Some(a) => format!(
-                "Reports go to {a}. The collector keeps daily counts only: no IP address, no raw report."
-            ),
-            None => "This version has no collector address yet, so nothing can be sent.".to_owned(),
+        let where_to = match snapshot.as_ref() {
+            None => String::new(),
+            Some(s) => match s.address.clone() {
+                Some(a) => format!(
+                    "Reports go to {a}. The collector keeps daily counts only: no IP address, no raw report."
+                ),
+                None => {
+                    "This version has no collector address yet, so nothing can be sent.".to_owned()
+                }
+            },
         };
         body = body.child(
             div()

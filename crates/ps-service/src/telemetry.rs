@@ -64,10 +64,16 @@ impl Config {
         started_at: i64,
     ) -> Self {
         let release_build = ps_update::build::RELEASE_BUILD;
+        let endpoint = Endpoint::this_build(release_build);
+        // A developer build has no installation kind. With the loopback test override set (screenshots, local
+        // trials; nothing listens there unless the developer runs it) it reports as an archive, so the interface can
+        // be seen; it still reaches the loopback address only.
+        let kind = map_kind(installation.kind)
+            .or_else(|| endpoint.as_ref().map(|_| schema::Kind::Archive));
         Self {
             release_build,
-            system: map_kind(installation.kind).map(ps_telemetry::system::probe),
-            endpoint: Endpoint::this_build(release_build),
+            system: kind.map(ps_telemetry::system::probe),
+            endpoint,
             forced_off: ps_telemetry::system::forced_off(),
             dir: TelemetryDir::for_user(),
             update_dir,

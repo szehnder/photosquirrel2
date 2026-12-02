@@ -983,9 +983,8 @@ impl Render for SettingsWindow {
                 body = body.child(self.render_item(def, cx));
             }
             if self.section == Section::General {
-                body = body.children(crate::updates_ui::settings_group(cx));
                 // The Privacy group: its two settings, then what is true now and "See exactly what is sent".
-                body = body.child(
+                let mut privacy = v_flex().w_full().child(
                     div()
                         .id("settings-privacy-group")
                         .test_support()
@@ -993,9 +992,17 @@ impl Render for SettingsWindow {
                         .child(eyebrow("Privacy", cx)),
                 );
                 for def in visible.iter().filter(|d| d.key.starts_with("telemetry.")) {
-                    body = body.child(self.render_item(def, cx));
+                    privacy = privacy.child(self.render_item(def, cx));
                 }
-                body = body.children(crate::telemetry_ui::privacy_status(cx));
+                privacy = privacy.children(crate::telemetry_ui::privacy_status(cx));
+                // Dev only (docs/gpui-notes.md): the group first, so a frame-one screenshot shows it.
+                if std::env::var_os("PHOTOSQUIRREL_SETTINGS_PRIVACY_FIRST").is_some() {
+                    body = body.child(privacy);
+                    body = body.children(crate::updates_ui::settings_group(cx));
+                } else {
+                    body = body.children(crate::updates_ui::settings_group(cx));
+                    body = body.child(privacy);
+                }
             }
         }
 

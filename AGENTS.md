@@ -22,9 +22,11 @@ Scale: 100k-1M+ files on mixed SSD/HDD/NAS.
   `changes/<name>/` holds in-flight work (proposal, design, tasks, delta specs). `ROADMAP.md` gives the order.
 - `crates/` (layering in ADR-0003, enforced by `cargo xtask layering`):
   - core (no tokio, no gpui-kit): `ps-model`, `ps-media`, `ps-hash`, `ps-dedup`, `ps-fixtures`, `ps-sysdecode`
-  - I/O (no gpui-kit): `ps-catalog`, `ps-scan`, `ps-llm`, `ps-export`, `ps-service` (the facade), `photosquirrel-cli`
+  - I/O (no gpui-kit): `ps-catalog`, `ps-scan`, `ps-llm`, `ps-export`, `ps-update`, `ps-telemetry` (opt-in reports,
+    ADR-0130; the CLI never names it), `ps-service` (the facade), `photosquirrel-cli`
   - UI: `ui-theme` (tokens), `ui-gallery` (virtualized grid), `ui-workspace` (shell, panels), `photosquirrel` (binary)
-- `xtask/`: `cargo xtask <ci|doctor|bench|timing|screenshot|package|spec-coverage|layering|tokens>`.
+- `xtask/`: `cargo xtask <ci|doctor|bench|timing|screenshot|package|spec-coverage|layering|tokens|release-stats|
+  telemetry-report|symbols|symbolicate>`. `collector/` is the telemetry Worker (Cloudflare; `npm test` needs no account).
 - `packaging/`: Linux packaging Docker image, desktop file, release notes template (ADR-0030).
 - `docs/gpui-notes.md`: hard-won GPUI API knowledge. Read it before UI work; add to it when an API surprises you.
 

@@ -541,3 +541,21 @@ loads the details within the grace). Headless tests call `window.render_frame` t
   `RUST_LOG=ui_workspace=info` logs `re-checking the sources (Asked)` or `(Focus)` when one starts. A KWin
   script that activates the app window sends no `wl_keyboard.enter`, so GPUI reports no activation change there;
   test the focus rule headlessly.
+
+## Reports UI and its dev-only screenshot switches (update-telemetry)
+- `telemetry_ui::TelemetryModel` mirrors `UpdateModel`: a snapshot read on the background executor, ticks on the
+  executor clock (so headless tests idle for 48 hours of app time), nothing on the UI thread touches a file. The
+  card, the Privacy group and the dialog read the snapshot; `TelemetryService::availability()` is pure (no I/O) and is
+  the only thing `render` asks the service.
+- The health question's card is only shown when `availability() == Ready`, which no shipped build is (the endpoint
+  constant is empty). So a screenshot of it needs a developer build with `PHOTOSQUIRREL_TELEMETRY_SERVER=http://127.0.0.1:9`
+  (loopback, nothing listens; the override is accepted in any build and gives a developer build a system value of
+  `archive`). Also needed: the update question answered (settings `[updates] mode = "automatic"` in `--config-dir`)
+  and a seeded library (`photosquirrel-cli --data-dir D demo`), or the card waits for the next start by design.
+- `--command shell::OpenSentDialog` opens "See exactly what is sent" before the first frame. The Privacy group is the
+  last block of Settings > General, below the fold at frame one: `PHOTOSQUIRREL_SETTINGS_PRIVACY_FIRST=1` draws it
+  first (dev only). A narrow capture needs `ui-state.json` in the data dir with a small `window`.
+- A settings window left open while a headless test idles for days of app time re-renders on every tick and is very
+  slow (minutes): open it after the idle loop, as `scenario_settings_reports_cannot_be_sent_yet` does.
+- Rows in the settings body below the fold are not `visible()` to `exists(..)`: assert through
+  `SettingsWindow::visible_keys` or open the dialog through `Shell::open_sent_dialog` directly.
