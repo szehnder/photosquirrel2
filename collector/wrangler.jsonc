@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "photosquirrel-collector",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+
+  // Workers Logs and traces must stay OFF: the collector writes no log and keeps no request data.
+  // New Workers have Workers Logs on by default, so the owner must also confirm in the Cloudflare dashboard
+  // (Worker > Observability) that logs are off after the first deploy.
+  "observability": { "enabled": false },
+
+  // No routes, no custom domain and no workers.dev hostname are configured here on purpose.
+  // The owner binds the hostname later (docs/releasing.md); nothing about it belongs in this repository yet.
+
+  "d1_databases": [
+    {
+      "binding": "DATABASE",
+      "database_name": "photosquirrel-telemetry",
+      // PLACEHOLDER. The owner replaces it with the id of the real database when creating it.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

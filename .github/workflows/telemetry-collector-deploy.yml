@@ -1,0 +1,70 @@
+name: Telemetry collector deploy
+
+# Deploys the telemetry collector (collector/, ADR-0130, ADR-0138) to Cloudflare. It runs only from a release tag
+# (`v*`), either pushed or by hand with `gh workflow run telemetry-collector-deploy.yml --ref v<version>`; from any
+# other ref the job does not start. The job runs in the protected `telemetry-collector` environment, which holds the
+# only two secrets involved (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID). Until the owner configures the
+# environment's token the job tests the collector, prints a notice and deploys nothing, so merging this file is safe.
+#
+# The token is read-only for the repository, no checkout keeps it in .git/config, and every action is pinned to a
+# commit. The deploy needs a real D1 database id in collector/wrangler.jsonc (it holds a placeholder) and the
+# hostname binding done by the owner in Cloudflare; neither is in this file.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two deploys must not interleave.
+concurrency:
+  group: telemetry-collector-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy the collector
+    # Refuses anything that is not a release tag (a manual run from a branch does not start).
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: telemetry-collector
+    defaults:
+      run:
+        working-directory: collector
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install
+        run: npm ci
+      - name: Test
+        run: npm test
+      # A secret cannot be tested in `if:`, so it is read once here, through the environment, never printed.
+      - name: Is the deploy configured
+        id: configured
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN is not set in the telemetry-collector environment: the collector was tested but not deployed."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Apply database migrations
+        if: steps.configured.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply DATABASE --remote
+      - name: Deploy
+        if: steps.configured.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy

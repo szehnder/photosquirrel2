@@ -1,0 +1,1 @@
+{"schema":1,"app":"0.5.1","os":{"family":"macos","version":"15.1"},"arch":"aarch64","kind":"mac_app","thread":"scan","location":"crates/ps-scan/src/walk.rs:212:17","stack":[{"module":"photosquirrel","offset":"0x1A2B"}]}

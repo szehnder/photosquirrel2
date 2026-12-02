@@ -1,0 +1,1 @@
+{"schema":1,"app":"0.5.1","os":{"family":"linux","distribution":"debian","version":"12"},"arch":"x86_64","kind":"deb","thread":"main","location":"ps-scan-0.5.1/src/lib.rs:9:1","stack":[{"module":"photosquirrel","offset":"0x1a2b3c"},{"module":"photosquirrel","offset":"-0x40"},{"module":"other"}]}

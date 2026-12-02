@@ -1,0 +1,47 @@
+name: Collector
+
+# Tests of the telemetry collector (collector/, ADR-0130, ADR-0138). They run in a local workerd with a simulated D1
+# and need no Cloudflare account, token or secret. Nothing is deployed from here (see telemetry-collector-deploy.yml).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "collector/**"
+      - "docs/telemetry.md"
+      - ".github/workflows/collector.yml"
+  pull_request:
+    paths:
+      - "collector/**"
+      - "docs/telemetry.md"
+      - ".github/workflows/collector.yml"
+
+# Read-only token; no checkout keeps it in .git/config; actions pinned to commits.
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run of the push before it; runs on main always finish.
+concurrency:
+  group: collector-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  collector-tests:
+    name: Collector tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: collector
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install
+        run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Test
+        run: npm test

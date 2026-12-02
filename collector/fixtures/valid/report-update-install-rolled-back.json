@@ -1,0 +1,1 @@
+{"schema":1,"os":{"family":"linux","distribution":"ubuntu","version":"24.04"},"arch":"x86_64","kind":"appimage","events":[{"name":"update_install","day":"2027-03-02","app":"0.5.1","previous":"0.5.1","target":"0.5.2","result":"rolled_back","reason":"start_failed"}]}
