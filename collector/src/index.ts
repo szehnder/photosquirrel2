@@ -6,8 +6,12 @@
 //   in the event, and it is checked against the current UTC date only to reject nonsense.
 // - A body is accepted only if it matches the schema EXACTLY (closed value sets, no unknown key). Else 400, dropped.
 
+import releases from "../releases.json";
+
 export interface Env {
   DATABASE: D1Database;
+  /** The most crash fingerprints kept (default 2000). A NEW fingerprint beyond it is answered 429; known ones still count. */
+  CRASH_ROW_LIMIT?: string;
   /** When set (non-empty) every POST is answered 410: the app stops sending until a newer version. */
   RETIRED?: string;
 }
@@ -15,6 +19,8 @@ export interface Env {
 const MAX_BYTES = 16384;
 const MAX_EVENTS = 50;
 const MAX_FRAMES = 64;
+const DEFAULT_CRASH_ROW_LIMIT = 2000;
+const MAX_RC = 20;
 
 const FAMILY = ["linux", "macos", "windows"];
 const DISTRIBUTION = [
@@ -36,7 +42,14 @@ const THREAD = ["main", "scan", "decode", "export", "update", "ai", "other"];
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}(-rc\.\d{1,3})?$/;
 const OS_VERSION = /^\d{1,3}(\.\d{1,3})?$/;
 const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
-const LOCATION = /^[A-Za-z0-9_.+/-]{1,160}\.rs:\d{1,6}:\d{1,4}$/;
+// The shapes the client rewrites a panic location to (ps_telemetry::crash::rewrite_location): a workspace path, a
+// registry crate (`name-1.2.3/...`) or the standard library (`rustc/library/...`). Nothing else is stored.
+const LOC_TAIL = "[A-Za-z0-9_.+/-]{1,140}\\.rs:\\d{1,6}:\\d{1,4}";
+const LOCATION_SHAPES = [
+  new RegExp(`^(?:crates|xtask)/${LOC_TAIL}$`),
+  new RegExp(`^[A-Za-z0-9_+-]{1,64}-\\d{1,4}\\.\\d{1,4}\\.\\d{1,4}(?:-[A-Za-z0-9.]{1,16})?(?:\\+[A-Za-z0-9.]{1,16})?/${LOC_TAIL}$`),
+  new RegExp(`^rustc/library/${LOC_TAIL}$`),
+];
 const OFFSET = /^-?0x[0-9a-f]{1,8}$/;
 
 type Obj = Record<string, unknown>;
@@ -55,8 +68,34 @@ function oneOf(v: unknown, set: string[]): v is string {
   return typeof v === "string" && set.includes(v);
 }
 
+/**
+ * A version is accepted when it is plausible: its MAJOR.MINOR.PATCH is a final release in releases.json, or is
+ * within the margin above the highest one (the same MINOR with at most `margin.patch` more patches, or the next
+ * MINOR with at most `margin.patch` patches); a `-rc.N` has N from 1 to 20. This bounds the number of distinct
+ * version values a sender can invent. The table is updated by the release process, before a tag.
+ */
+const RELEASED = new Set<string>(releases.released);
+const HIGHEST = releases.released
+  .map((v) => v.split(".").map(Number))
+  .reduce((a, b) => ((a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) >= 0 ? a : b));
+
+function plausible(base: number[], text: string): boolean {
+  if (RELEASED.has(text)) return true;
+  const [maj, min, pat] = base;
+  const margin = releases.margin.patch;
+  if (maj !== HIGHEST[0]) return false;
+  if (min === HIGHEST[1]) return pat > HIGHEST[2] && pat <= HIGHEST[2] + margin;
+  return min === HIGHEST[1] + 1 && pat <= margin;
+}
+
 function versionOk(v: unknown): v is string {
-  return typeof v === "string" && VERSION.test(v);
+  if (typeof v !== "string" || !VERSION.test(v)) return false;
+  const [base, rc] = v.split("-rc.");
+  if (rc !== undefined) {
+    const n = Number(rc);
+    if (n < 1 || n > MAX_RC) return false;
+  }
+  return plausible(base.split(".").map(Number), base);
 }
 
 /** `day` is YYYY-MM-DD, a real date, from 31 days before to 1 day after the current UTC date. */
@@ -120,10 +159,12 @@ function eventRow(e: unknown, nowMs: number): Row | null {
   if (!isObj(e) || typeof e.name !== "string") return null;
   if (!dayOk(e.day, nowMs) || !versionOk(e.app)) return null;
   const base = { day: e.day, name: e.name, app: e.app };
-  // `reason` only with failed or rolled_back; "" when absent, null when invalid.
+  // `reason` goes with failed and rolled_back and with nothing else (as in the client schema): required there,
+  // refused elsewhere. "" when absent, null when invalid.
   const reasonOf = (): string | null => {
-    if (!("reason" in e)) return "";
-    if (e.result !== "failed" && e.result !== "rolled_back") return null;
+    const failed = e.result === "failed" || e.result === "rolled_back";
+    if (!("reason" in e)) return failed ? null : "";
+    if (!failed) return null;
     return oneOf(e.reason, REASON) ? e.reason : null;
   };
   switch (e.name) {
@@ -191,7 +232,7 @@ interface Crash {
 }
 
 function locationOk(s: string): boolean {
-  return LOCATION.test(s) && !s.startsWith("/") && !s.includes("..") && !s.includes("//");
+  return s.length <= 160 && !s.includes("..") && !s.includes("//") && LOCATION_SHAPES.some((r) => r.test(s));
 }
 
 function parseCrash(v: unknown): Crash | null {
@@ -262,28 +303,51 @@ const empty = (status: number, headers?: Record<string, string>) => new Response
 async function storeHealth(db: D1Database, h: Health): Promise<void> {
   const sql =
     "INSERT INTO counts (day, name, app, os_family, os_distribution, os_version, arch, kind, a, b, c, n) " +
-    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1) " +
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) " +
     "ON CONFLICT (day, name, app, os_family, os_distribution, os_version, arch, kind, a, b, c) " +
-    "DO UPDATE SET n = n + 1";
+    "DO UPDATE SET n = n + ?12";
+  // Identical events of one report are one write that adds their number (at most 50 writes per request).
+  const merged = new Map<string, { row: Row; n: number }>();
+  for (const r of h.rows) {
+    const key = JSON.stringify([r.day, r.name, r.app, r.a, r.b, r.c]);
+    const hit = merged.get(key);
+    if (hit) hit.n += 1;
+    else merged.set(key, { row: r, n: 1 });
+  }
   await db.batch(
-    h.rows.map((r) =>
+    [...merged.values()].map(({ row: r, n }) =>
       db
         .prepare(sql)
-        .bind(r.day, r.name, r.app, h.os.family, h.os.distribution, h.os.version, h.arch, h.kind, r.a, r.b, r.c),
+        .bind(r.day, r.name, r.app, h.os.family, h.os.distribution, h.os.version, h.arch, h.kind, r.a, r.b, r.c, n),
     ),
   );
 }
 
-async function storeCrash(db: D1Database, c: Crash): Promise<void> {
+/** Whether the crash was counted: false when it is a NEW fingerprint and the row limit is reached. */
+async function storeCrash(db: D1Database, c: Crash, limit: number): Promise<boolean> {
   const first5 = c.frames.slice(0, 5).map((f) => `${f.module}:${f.offset}`).join(",");
   const fingerprint = await sha256Hex(`${c.app}\n${c.location}\n${first5}`);
-  await db
+  // A known fingerprint is always counted (one write).
+  const known = await db.prepare("UPDATE crashes SET n = n + 1 WHERE fingerprint = ?1").bind(fingerprint).run();
+  if (known.meta.changes > 0) return true;
+  // A new one is inserted only while the counter is below the limit (one read, then at most two writes).
+  const added = await db
     .prepare(
       "INSERT INTO crashes (fingerprint, app, os_family, arch, kind, thread, location, stack, n) " +
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1) ON CONFLICT (fingerprint) DO UPDATE SET n = n + 1",
+        "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1 " +
+        "WHERE (SELECT n FROM limits WHERE name = 'crash_rows') < ?9 " +
+        "ON CONFLICT (fingerprint) DO UPDATE SET n = n + 1",
     )
-    .bind(fingerprint, c.app, c.osFamily, c.arch, c.kind, c.thread, c.location, c.stack)
+    .bind(fingerprint, c.app, c.osFamily, c.arch, c.kind, c.thread, c.location, c.stack, limit)
     .run();
+  if (added.meta.changes === 0) return false;
+  await db.prepare("UPDATE limits SET n = (SELECT COUNT(*) FROM crashes) WHERE name = 'crash_rows'").run();
+  return true;
+}
+
+function crashLimit(env: Env): number {
+  const n = Number(env.CRASH_ROW_LIMIT);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_CRASH_ROW_LIMIT;
 }
 
 export default {
@@ -310,7 +374,7 @@ export default {
       } else {
         const c = parseCrash(json);
         if (!c) return empty(400);
-        await storeCrash(env.DATABASE, c);
+        if (!(await storeCrash(env.DATABASE, c, crashLimit(env)))) return empty(429);
       }
     } catch {
       return empty(500);

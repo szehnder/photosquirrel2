@@ -32,6 +32,7 @@ beforeEach(async () => {
   vi.setSystemTime(new Date(NOW));
   await env.DATABASE.exec("DELETE FROM counts");
   await env.DATABASE.exec("DELETE FROM crashes");
+  await env.DATABASE.exec("UPDATE limits SET n = 0");
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -97,7 +98,8 @@ describe("scenarios", () => {
       "fingerprint", "app", "os_family", "arch", "kind", "thread", "location", "stack", "n",
     ]);
     const tables = (await rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'd1_migrations'")).map((r) => r.name);
-    expect(tables.sort()).toEqual(["counts", "crashes"]);
+    expect(tables.sort()).toEqual(["counts", "crashes", "limits"]);
+    expect(await columns("limits")).toEqual(["name", "n"]);
   });
 });
 
@@ -139,6 +141,79 @@ describe("counting", () => {
     await post("/v1/crash", JSON.stringify(a));
     await post("/v1/crash", JSON.stringify(b));
     expect(await rows("SELECT n FROM crashes")).toHaveLength(2);
+  });
+});
+
+describe("cardinality limits", () => {
+  const crashAt = (location: string) => {
+    const c = JSON.parse(valid["../fixtures/valid/crash-with-location.json"]);
+    c.location = location;
+    return JSON.stringify(c);
+  };
+
+  it("scenario_telemetry_crash_rows_are_capped: a new fingerprint beyond the limit is refused, a known one still counts", async () => {
+    const limit = { CRASH_ROW_LIMIT: "2" };
+    expect((await post("/v1/crash", crashAt("crates/a/src/a.rs:1:1"), {}, limit)).status).toBe(204);
+    expect((await post("/v1/crash", crashAt("crates/b/src/b.rs:1:1"), {}, limit)).status).toBe(204);
+    const refused = await post("/v1/crash", crashAt("crates/c/src/c.rs:1:1"), {}, limit);
+    expect(refused.status).toBe(429);
+    expect(await refused.text()).toBe("");
+    expect((await post("/v1/crash", crashAt("crates/a/src/a.rs:1:1"), {}, limit)).status).toBe(204);
+    const r = await rows("SELECT location, n FROM crashes ORDER BY location");
+    expect(r).toEqual([
+      { location: "crates/a/src/a.rs:1:1", n: 2 },
+      { location: "crates/b/src/b.rs:1:1", n: 1 },
+    ]);
+  });
+
+  it("keeps 2000 crash rows by default", async () => {
+    await env.DATABASE.exec("UPDATE limits SET n = 2000");
+    const res = await post("/v1/crash", crashAt("crates/z/src/z.rs:9:9"));
+    expect(res.status).toBe(429);
+    expect(await rows("SELECT n FROM crashes")).toEqual([]);
+  });
+
+  it("writes one statement for identical events and at most one per distinct event", async () => {
+    let prepared = 0;
+    const counting = new Proxy(env.DATABASE, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop);
+        if (prop === "prepare") {
+          return (q: string) => {
+            prepared += 1;
+            return target.prepare(q);
+          };
+        }
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const body = valid["../fixtures/valid/report-fifty-events.json"];
+    expect((await post("/v1/report", body, {}, { DATABASE: counting })).status).toBe(204);
+    expect(prepared).toBe(1);
+    expect(await rows("SELECT n FROM counts")).toEqual([{ n: 50 }]);
+    prepared = 0;
+    await post("/v1/report", valid["../fixtures/valid/report-full-day-four-events.json"], {}, { DATABASE: counting });
+    expect(prepared).toBe(4);
+  });
+
+  it("accepts versions of the release table and its margin, nothing else", async () => {
+    const one = (app: string) =>
+      JSON.stringify({ ...JSON.parse(valid["../fixtures/valid/report-active-day.json"]), events: [{ name: "active_day", day: "2027-03-02", app, update_mode: "off" }] });
+    for (const app of ["0.1.0", "0.6.0", "0.6.1", "0.6.3", "0.7.0", "0.7.3", "0.7.1-rc.20", "0.6.0-rc.1"]) {
+      expect((await post("/v1/report", one(app))).status, app).toBe(204);
+    }
+    for (const app of ["0.6.4", "0.7.4", "0.8.0", "1.0.0", "0.5.9", "0.6.0-rc.0", "0.6.0-rc.21", "0.0.1", "99.99.99"]) {
+      expect((await post("/v1/report", one(app))).status, app).toBe(400);
+    }
+  });
+
+  it("refuses a failed result without a reason and a reason without a failure", async () => {
+    const mk = (event: object) =>
+      JSON.stringify({ ...JSON.parse(valid["../fixtures/valid/report-active-day.json"]), events: [event] });
+    const day = "2027-03-02";
+    expect((await post("/v1/report", mk({ name: "update_check", day, app: "0.5.1", result: "failed" }))).status).toBe(400);
+    expect((await post("/v1/report", mk({ name: "update_check", day, app: "0.5.1", result: "failed", reason: "network" }))).status).toBe(204);
+    expect((await post("/v1/report", mk({ name: "update_check", day, app: "0.5.1", result: "available", reason: "network" }))).status).toBe(400);
   });
 });
 

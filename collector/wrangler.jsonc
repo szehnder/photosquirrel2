@@ -9,8 +9,16 @@
   // (Worker > Observability) that logs are off after the first deploy.
   "observability": { "enabled": false },
 
-  // No routes, no custom domain and no workers.dev hostname are configured here on purpose.
-  // The owner binds the hostname later (docs/releasing.md); nothing about it belongs in this repository yet.
+  // No workers.dev hostname and no preview URLs, set explicitly: Wrangler's own default for `workers_dev` is TRUE
+  // (config schema of Wrangler 4.170.0), which would publish the Worker on <name>.<account>.workers.dev at the first
+  // deploy. `preview_urls` defaults to false; it is set so a later default cannot change it.
+  "workers_dev": false,
+  "preview_urls": false,
+
+  // No route is configured here on purpose: the hostname is the owner's to choose. The owner step is to add
+  //   "routes": [{ "pattern": "<hostname>", "custom_domain": true }]
+  // (or a zone route) once the zone exists (docs/releasing.md, "Telemetry collector and symbols").
+  // Until then the Worker is deployed but reachable by no address at all.
 
   "d1_databases": [
     {

@@ -1,0 +1,5 @@
+{
+  "_comment": "Final releases the collector accepts as a version, ascending. The release process adds the new version in the release commit, BEFORE the tag (docs/releasing.md). A release candidate needs no entry: -rc.N (N up to 20) is accepted for any accepted base.",
+  "released": ["0.1.0", "0.2.0", "0.3.0", "0.3.1", "0.4.0", "0.5.0", "0.5.1", "0.5.2", "0.6.0"],
+  "margin": { "patch": 3 }
+}
