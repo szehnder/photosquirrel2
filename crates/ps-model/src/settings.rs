@@ -16,8 +16,9 @@ use crate::ClassifierSettings;
 /// Version 2 (ADR-0047): hosted consent is `ai.consent`, bound to a provider and a host; version 1's
 /// `ai.hosted_consent = true` is ignored (consent must be given again). Version 3 (ADR-0052):
 /// `scanning.include_hidden` defaults to on; version 2's value was never honoured and becomes `true`. Version 4
-/// (ADR-0124): `[updates]`, whose mode stays undecided until the user answers the update question.
-pub const SETTINGS_VERSION: u32 = 4;
+/// (ADR-0124): `[updates]`, whose mode stays undecided until the user answers the update question. Version 5
+/// (ADR-0130): `[telemetry]`, undecided and off until the user chooses.
+pub const SETTINGS_VERSION: u32 = 5;
 
 /// Everything the user can set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +32,7 @@ pub struct Settings {
     pub export: Export,
     pub updates: Updates,
     pub review: Review,
+    pub telemetry: Telemetry,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             export: Export::default(),
             updates: Updates::default(),
             review: Review::default(),
+            telemetry: Telemetry::default(),
         }
     }
 }
@@ -591,6 +594,128 @@ impl<'de> Deserialize<'de> for Updates {
     }
 }
 
+/// Whether anonymous health reports are recorded and sent (ADR-0130, spec `telemetry`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthReports {
+    /// Not asked yet: nothing is recorded or sent.
+    #[default]
+    Undecided,
+    On,
+    Off,
+}
+
+impl HealthReports {
+    pub fn id(self) -> &'static str {
+        match self {
+            HealthReports::Undecided => "undecided",
+            HealthReports::On => "on",
+            HealthReports::Off => "off",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        [HealthReports::Undecided, HealthReports::On, HealthReports::Off]
+            .into_iter()
+            .find(|c| c.id() == id)
+    }
+}
+
+/// Whether crash reports are sent (ADR-0130, ADR-0138). Independent of [`HealthReports`] and of the update mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashReports {
+    #[default]
+    Off,
+    /// Each report is shown in full at the next start and sent only when the user says so.
+    Ask,
+    Always,
+}
+
+impl CrashReports {
+    pub const CHOICES: [CrashReports; 3] =
+        [CrashReports::Off, CrashReports::Ask, CrashReports::Always];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            CrashReports::Off => "off",
+            CrashReports::Ask => "ask",
+            CrashReports::Always => "always",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CrashReports::Off => "Off",
+            CrashReports::Ask => "Ask me each time",
+            CrashReports::Always => "Always send",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::CHOICES.into_iter().find(|c| c.id() == id)
+    }
+}
+
+/// `[telemetry]`, read leniently like `[updates]`: an unknown value fails validation for that key alone and
+/// behaves as off (undecided counts as off too: nothing is recorded or sent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Telemetry {
+    pub health_reports: HealthReports,
+    pub crash_reports: CrashReports,
+    /// The unknown value the file named for `health_reports`, if any (never written back).
+    #[serde(skip)]
+    pub invalid_health: Option<String>,
+    /// The unknown value the file named for `crash_reports`, if any (never written back).
+    #[serde(skip)]
+    pub invalid_crash: Option<String>,
+}
+
+impl Telemetry {
+    pub fn set_health(&mut self, choice: HealthReports) {
+        self.health_reports = choice;
+        self.invalid_health = None;
+    }
+
+    pub fn set_crash(&mut self, choice: CrashReports) {
+        self.crash_reports = choice;
+        self.invalid_crash = None;
+    }
+}
+
+impl<'de> Deserialize<'de> for Telemetry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            health_reports: Option<String>,
+            crash_reports: Option<String>,
+        }
+        let raw = Raw::deserialize(d)?;
+        let (health_reports, invalid_health) = match raw.health_reports.as_deref() {
+            None => (HealthReports::Undecided, None),
+            Some(v) => match HealthReports::from_id(v) {
+                Some(c) => (c, None),
+                // Unknown: off, so nothing is recorded or sent.
+                None => (HealthReports::Off, Some(v.to_owned())),
+            },
+        };
+        let (crash_reports, invalid_crash) = match raw.crash_reports.as_deref() {
+            None => (CrashReports::Off, None),
+            Some(v) => match CrashReports::from_id(v) {
+                Some(c) => (c, None),
+                None => (CrashReports::Off, Some(v.to_owned())),
+            },
+        };
+        Ok(Self {
+            health_reports,
+            crash_reports,
+            invalid_health,
+            invalid_crash,
+        })
+    }
+}
+
 /// `[review]`: how aggressively similar shots are stacked (best-of-stacks, ADR-0135). Read leniently, like
 /// `[updates]`: a window out of range or an unknown similarity fails validation for that key alone and behaves as
 /// its default, so one bad value does not send the whole file to corrupt-file recovery.
@@ -789,6 +914,18 @@ impl Settings {
             err(
                 "updates.channel",
                 format!("Unknown update channel {channel:?}: use stable or beta."),
+            );
+        }
+        if let Some(v) = &self.telemetry.invalid_health {
+            err(
+                "telemetry.health_reports",
+                format!("Unknown value {v:?}: use undecided, on or off."),
+            );
+        }
+        if let Some(v) = &self.telemetry.invalid_crash {
+            err(
+                "telemetry.crash_reports",
+                format!("Unknown value {v:?}: use off, ask or always."),
             );
         }
         if self.ai.requests_per_minute == Some(0) {

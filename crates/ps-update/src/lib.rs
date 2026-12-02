@@ -25,7 +25,7 @@ pub mod version;
 pub mod testing;
 
 pub use dir::UpdateDir;
-pub use error::UpdateError;
+pub use error::{ReasonClass, UpdateError};
 pub use manifest::{Manifest, Package};
 pub use state::UpdateState;
 

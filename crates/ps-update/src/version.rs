@@ -105,3 +105,11 @@ mod tests {
         assert!(offered(&v("0.4.0"), &v("0.4.2"), None, &[v("0.4.1")]));
     }
 }
+
+/// Whether version text `a` is newer than version text `b`; unreadable versions are not.
+pub fn newer_text(a: &str, b: &str) -> bool {
+    match (Version::parse(a), Version::parse(b)) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => false,
+    }
+}

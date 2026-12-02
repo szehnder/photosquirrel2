@@ -40,6 +40,26 @@ pub type ModeSource = Arc<dyn Fn() -> UpdateMode + Send + Sync>;
 /// The current update channel, read from the app's settings in memory (ADR-0131).
 pub type ChannelSource = Arc<dyn Fn() -> UpdateChannel + Send + Sync>;
 
+/// What a check or a download did, as typed values (never text): the only thing the update service tells the
+/// telemetry service, which records it only when the user opted in (ADR-0130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation<'a> {
+    Check(Result<CheckOutcome, ps_update::ReasonClass>),
+    Download {
+        target: &'a str,
+        result: Result<(), ps_update::ReasonClass>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOutcome {
+    UpToDate,
+    Available,
+}
+
+/// Called after every check and download, on the thread that ran it.
+pub type Observer = Arc<dyn Fn(Observation<'_>) + Send + Sync>;
+
 /// What file-changing operation runs now (ADR-0065), in words for "Available when <it> finishes": `"the scan"`,
 /// `"the export"`, `"the cleanup"`; `None` when none does.
 pub type BusyProbe = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
@@ -248,6 +268,8 @@ struct Shared {
     installation: Installation,
     mode: ModeSource,
     busy_probe: Mutex<Option<BusyProbe>>,
+    /// Told about each check and download (telemetry).
+    observer: Mutex<Option<Observer>>,
     /// The channel the settings name; stable until [`UpdateService::set_channel_source`].
     channel: Mutex<ChannelSource>,
     /// The installed CLI that becomes the installer helper.
@@ -301,6 +323,7 @@ impl UpdateService {
                 installation,
                 mode,
                 busy_probe: Mutex::new(None),
+                observer: Mutex::new(None),
                 channel: Mutex::new(Arc::new(|| UpdateChannel::Stable)),
                 cli: Mutex::new(None),
                 started_at,
@@ -378,6 +401,27 @@ impl UpdateService {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(probe);
         self.refresh(ps_update::now_secs());
+    }
+
+    /// Tell the service who wants to hear about each check and download's outcome (class only).
+    pub fn set_observer(&self, observer: Observer) {
+        *self
+            .shared
+            .observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    fn observe(&self, what: Observation<'_>) {
+        let observer = self
+            .shared
+            .observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(o) = observer {
+            o(what);
+        }
     }
 
     /// Tell the service where the update channel is chosen (Settings). Stable until then.
@@ -666,6 +710,11 @@ impl UpdateService {
         };
         let r = self.shared.updater.check_with(now, options);
         self.set_busy(None);
+        self.observe(Observation::Check(match &r {
+            Ok(Outcome::UpToDate) => Ok(CheckOutcome::UpToDate),
+            Ok(Outcome::Available(_)) => Ok(CheckOutcome::Available),
+            Err(e) => Err(e.class()),
+        }));
         r
     }
 
@@ -713,6 +762,10 @@ impl UpdateService {
         self.set_busy(Some(Busy::Downloading));
         let r = self.shared.updater.download(&manifest, package).map(|_| ());
         self.set_busy(None);
+        self.observe(Observation::Download {
+            target: &manifest.version,
+            result: r.as_ref().map(|_| ()).map_err(UpdateError::class),
+        });
         if let Err(e) = &r {
             log::warn!("update download: {e}");
         }
@@ -884,6 +937,7 @@ pub fn record_failure(updater: &Updater, version: &str, message: &str) {
             current: updater.installed.to_string(),
             message: message.to_owned(),
             reason: FailureReason::Install,
+            class: ps_update::ReasonClass::Other,
         },
     );
 }
@@ -1084,6 +1138,7 @@ pub fn trial_start(
                     current: kept,
                     message: "the new version did not start twice in a row".into(),
                     reason: FailureReason::Start,
+                    class: ps_update::ReasonClass::StartFailed,
                 },
             );
             TrialStart::RollingBack
@@ -1102,6 +1157,7 @@ pub fn trial_start(
                     current: installed,
                     message: e.to_string(),
                     reason: FailureReason::StartKept,
+                    class: ps_update::ReasonClass::StartFailed,
                 },
             );
             TrialStart::Kept

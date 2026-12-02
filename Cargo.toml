@@ -23,6 +23,7 @@ ps-llm = { path = "crates/ps-llm" }
 ps-export = { path = "crates/ps-export" }
 ps-service = { path = "crates/ps-service" }
 ps-update = { path = "crates/ps-update" }
+ps-telemetry = { path = "crates/ps-telemetry" }
 ui-theme = { path = "crates/ui-theme" }
 ui-gallery = { path = "crates/ui-gallery" }
 ui-workspace = { path = "crates/ui-workspace" }

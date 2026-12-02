@@ -37,4 +37,5 @@ pub mod scans;
 pub mod secrets;
 pub mod settings;
 pub mod stacks;
+pub mod telemetry;
 pub mod updates;

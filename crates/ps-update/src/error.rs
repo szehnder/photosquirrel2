@@ -31,6 +31,9 @@ pub enum UpdateError {
     StillRunning,
     #[error("{0}")]
     Failed(String),
+    /// The installed program did not report the expected name and version.
+    #[error("{0}")]
+    VersionMismatch(String),
     /// macOS refused to replace the app; the verified update was saved to this file instead.
     #[error("macOS did not allow PhotoSquirrel to replace itself; the update is saved in {}", .0.display())]
     Fallback(std::path::PathBuf),
@@ -39,4 +42,83 @@ pub enum UpdateError {
     Stopped,
     #[error("{0}")]
     Io(#[from] io::Error),
+}
+
+/// Why an update step failed, as one short closed code (spec `telemetry` "Closed reason classes"). Never carries
+/// text: a class is all that may leave the machine about a failure, and only after an opt-in (ADR-0130).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonClass {
+    Network,
+    HttpStatus,
+    UntrustedRedirect,
+    Signature,
+    HashMismatch,
+    NoSpace,
+    OsRefused,
+    VersionCheck,
+    StartFailed,
+    User,
+    Io,
+    #[default]
+    Other,
+}
+
+impl ReasonClass {
+    /// Every class, in documentation order.
+    pub const ALL: [ReasonClass; 12] = [
+        ReasonClass::Network,
+        ReasonClass::HttpStatus,
+        ReasonClass::UntrustedRedirect,
+        ReasonClass::Signature,
+        ReasonClass::HashMismatch,
+        ReasonClass::NoSpace,
+        ReasonClass::OsRefused,
+        ReasonClass::VersionCheck,
+        ReasonClass::StartFailed,
+        ReasonClass::User,
+        ReasonClass::Io,
+        ReasonClass::Other,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ReasonClass::Network => "network",
+            ReasonClass::HttpStatus => "http_status",
+            ReasonClass::UntrustedRedirect => "untrusted_redirect",
+            ReasonClass::Signature => "signature",
+            ReasonClass::HashMismatch => "hash_mismatch",
+            ReasonClass::NoSpace => "no_space",
+            ReasonClass::OsRefused => "os_refused",
+            ReasonClass::VersionCheck => "version_check",
+            ReasonClass::StartFailed => "start_failed",
+            ReasonClass::User => "user",
+            ReasonClass::Io => "io",
+            ReasonClass::Other => "other",
+        }
+    }
+}
+
+impl UpdateError {
+    /// The class of this error. An exhaustive `match`: a new variant does not compile until it has a class.
+    pub fn class(&self) -> ReasonClass {
+        match self {
+            UpdateError::Network(_) => ReasonClass::Network,
+            UpdateError::Status(_) => ReasonClass::HttpStatus,
+            UpdateError::UntrustedRedirect(_)
+            | UpdateError::TooManyRedirects
+            | UpdateError::Insecure(_) => ReasonClass::UntrustedRedirect,
+            UpdateError::BadSignature | UpdateError::BadManifest(_) => ReasonClass::Signature,
+            UpdateError::Mismatch | UpdateError::TooLarge(_) => ReasonClass::HashMismatch,
+            UpdateError::NoSpace { .. } => ReasonClass::NoSpace,
+            UpdateError::Fallback(_) => ReasonClass::OsRefused,
+            UpdateError::VersionMismatch(_) => ReasonClass::VersionCheck,
+            UpdateError::Io(_) => ReasonClass::Io,
+            UpdateError::DeveloperBuild
+            | UpdateError::BadServerOverride(_)
+            | UpdateError::StillRunning
+            | UpdateError::Failed(_)
+            | UpdateError::Stopped => ReasonClass::Other,
+        }
+    }
 }

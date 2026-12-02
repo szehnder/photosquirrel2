@@ -66,6 +66,18 @@ pub struct UpdateState {
     pub beta_failure: Option<String>,
     /// A newer version this installation is not offered (yet), from the last check.
     pub rollout_note: Option<RolloutNote>,
+    /// The last user-chosen rollback ("Go back to"), kept so the restored version can report it once.
+    pub rolled_back: Option<RolledBack>,
+}
+
+/// A rollback the user asked for, done by the installer helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolledBack {
+    pub at: i64,
+    /// The version that was replaced.
+    pub from: String,
+    /// The version that was put back.
+    pub to: String,
 }
 
 /// The first sighting of a version.
@@ -97,6 +109,9 @@ pub struct Failure {
     /// What failed: the install, or the new version's first starts.
     #[serde(default)]
     pub reason: FailureReason,
+    /// The closed class of the failure (never text); `other` for entries written before it existed.
+    #[serde(default)]
+    pub class: crate::error::ReasonClass,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -292,6 +292,14 @@ fn migrate(mut settings: Settings) -> Settings {
             settings.settings_version
         );
     }
+    if settings.settings_version < 5 {
+        // ADR-0130: a file from before reports leaves both choices as they default (undecided and off); nothing
+        // is recorded or sent until the user chooses.
+        log::info!(
+            "settings version {} -> 5: health reports are undecided and crash reports off",
+            settings.settings_version
+        );
+    }
     if settings.settings_version > SETTINGS_VERSION {
         log::warn!(
             "settings were written by a newer PhotoSquirrel (version {}); unknown keys are ignored",
@@ -392,3 +400,5 @@ pub fn preview_cache_bytes(settings: &Settings) -> u64 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod telemetry_tests;

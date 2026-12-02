@@ -16,6 +16,7 @@ ps-export.workspace = true
 ps-media.workspace = true
 ps-sysdecode.workspace = true
 ps-update.workspace = true
+ps-telemetry.workspace = true
 # Demo AI insights describe the generated corpus scene of each image (insights::seed_demo_from).
 ps-fixtures.workspace = true
 serde_json.workspace = true

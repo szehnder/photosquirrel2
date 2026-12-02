@@ -429,7 +429,7 @@ pub fn smoke(program: &Path, name: &str, version: &str) -> Result<(), UpdateErro
     if out.status.success() && words.next() == Some(name) && words.next() == Some(version) {
         Ok(())
     } else {
-        Err(UpdateError::Failed(format!(
+        Err(UpdateError::VersionMismatch(format!(
             "{} reported {:?} instead of {name} {version}",
             program.display(),
             text.trim()
@@ -505,6 +505,7 @@ pub fn finish(
                 current: plan.current.clone(),
                 message: e.to_string(),
                 reason: crate::state::FailureReason::Install,
+                class: e.class(),
             });
             state.save(dir)?;
             history::record(
@@ -638,6 +639,12 @@ fn rollback(
     cleanup_staging(kind, plan);
     let mut state = UpdateState::load(dir);
     state.skip(&plan.current);
+    // What the restored version tells (only if the user opted in to reports): which version it replaced.
+    state.rolled_back = Some(crate::state::RolledBack {
+        at: crate::now_secs(),
+        from: plan.current.clone(),
+        to: plan.version.clone(),
+    });
     state.kept = None;
     state.trial = None;
     state.ready = None;

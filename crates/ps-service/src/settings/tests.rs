@@ -32,7 +32,7 @@ fn scenario_settings_settings_persist_across_restart() {
     assert_eq!(cli.path(), app.path());
     // Human-readable and versioned.
     let text = std::fs::read_to_string(app.path()).unwrap();
-    assert!(text.contains("settings_version = 4"), "{text}");
+    assert!(text.contains("settings_version = 5"), "{text}");
     assert!(text.contains("theme = \"light\""), "{text}");
 }
 
@@ -331,7 +331,7 @@ fn scenario_settings_older_settings_file_upgraded_to_undecided() {
     assert_eq!(s.scanning.preview_cache_gb, 7.5);
     store.save(&s).unwrap();
     let text = std::fs::read_to_string(store.path()).unwrap();
-    assert!(text.contains("settings_version = 4"), "{text}");
+    assert!(text.contains("settings_version = 5"), "{text}");
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn scenario_settings_channel_defaults_to_stable() {
     // No settings-file version bump: it is still version 4.
     store.save(&s).unwrap();
     let text = std::fs::read_to_string(store.path()).unwrap();
-    assert!(text.contains("settings_version = 4"), "{text}");
+    assert!(text.contains("settings_version = 5"), "{text}");
 }
 
 #[test]

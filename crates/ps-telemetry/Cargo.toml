@@ -1,0 +1,24 @@
+[package]
+name = "ps-telemetry"
+description = "Opt-in anonymous health and crash reports: the closed schema, queue, sender and crash capture (ADR-0130, ADR-0137)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Blocking HTTPS on a plain thread: no async runtime (ADR-0127, ADR-0137).
+ureq = { workspace = true, features = ["platform-verifier"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+directories.workspace = true
+# Stack addresses of a panic (already in the lock file through other crates).
+backtrace = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

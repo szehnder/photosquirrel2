@@ -6445,6 +6445,7 @@ dependencies = [
  "ps-model",
  "ps-scan",
  "ps-sysdecode",
+ "ps-telemetry",
  "ps-update",
  "rusqlite",
  "serde",
@@ -6465,6 +6466,20 @@ dependencies = [
  "ps-media",
  "ps-model",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "ps-telemetry"
+version = "0.6.0"
+dependencies = [
+ "backtrace",
+ "directories",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
 ]
 
 [[package]]
