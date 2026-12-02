@@ -220,3 +220,21 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
   card and no request, and `cargo xtask ci`.
 - [ ] 9.7 Gate review by a fresh agent, as 8.4, for the crash path: what a report can contain, review before
   sending, symbols never leave the project. Verify: the verdict is recorded here.
+
+## 10. Gate review fixes (2026-12-02; the review passed with fixes)
+
+- [x] 10.1 Consent carried to an address, the switch disabled without one, and the tests of design "Gate review
+  fixes" M1. Verify: the four scenarios named there pass.
+- [x] 10.2 `workers_dev: false`, `preview_urls: false`, the Wrangler default checked and recorded (design M2).
+- [x] 10.3 Collector allowlists and caps (versions, crash locations, crash rows, writes per request), new shared
+  fixtures (invalid and valid) read by both the collector and the client contract test, and the risk written in
+  `docs/telemetry.md` and design. Verify: `npm test` in `collector/` and `cargo test -p ps-telemetry --test schema`.
+- [x] 10.4 The card and the dialog say the IP address is not stored and is visible in transit; the exact request
+  headers are asserted. Verify: `scenario_telemetry_request_carries_no_identifiers`.
+- [x] 10.5 L5 to L13 of the review: dialog wording, status bar, crash purge, failed-without-reason, golden update
+  request, lock during the request, permanent `4xx`, ADR-0138 anchor name, Privacy above Updates.
+- [ ] 10.6 Owner: **before setting a real endpoint** work through the checklist in `docs/releasing.md` ("Before
+  setting a real endpoint"): re-read the review's findings; `strings` shows the address in the desktop binary and
+  not in `photosquirrel-cli`; the first real send shows the asserted headers and answers `204`/`400`; Cloudflare
+  Workers Logs and Logpush off, no `workers.dev` name, the per-IP rate rule on; docs, README and the card name the
+  real hostname; ADR-0138 accepted.

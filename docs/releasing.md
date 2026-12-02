@@ -290,10 +290,41 @@ set it. Everything below is the owner's, and nothing in the repository does it f
    secrets `CLOUDFLARE_API_TOKEN` (the "Edit Cloudflare Workers" template, scoped to the one account; D1 edit is
    needed for migrations) and `CLOUDFLARE_ACCOUNT_ID`. Tag a release: the `Telemetry collector deploy` workflow
    runs the tests, applies the migrations and deploys. It skips with a notice while the token is empty.
-5. Bind the hostname to the Worker (a custom domain or route in the dashboard), then check:
+5. Bind the hostname to the Worker: add to `collector/wrangler.jsonc`
+   `"routes": [{ "pattern": "<hostname>", "custom_domain": true }]` (or a zone route) and deploy. The config sets
+   `workers_dev: false` and `preview_urls: false` on purpose (Wrangler's own default for `workers_dev` is true), so
+   until this step the Worker has no address at all; after it, check in the dashboard that no `*.workers.dev`
+   hostname is enabled for it. Then check:
    `curl -i -X POST https://<hostname>/v1/report -H 'content-type: application/json' --data @collector/fixtures/valid/report-active-day.json`
    answers `204` (use a recent `day`), and the same with an extra field answers `400`.
-6. Set `BUILT_IN_ENDPOINT` to `"https://<hostname>"` (no path), update `docs/telemetry.md` and the README, ship.
+6. Work through "Before setting a real endpoint" below, then set `BUILT_IN_ENDPOINT` to `"https://<hostname>"` (no
+   path), update `docs/telemetry.md` and the README, ship.
+
+### Before setting a real endpoint (owner checklist)
+
+Do not set `BUILT_IN_ENDPOINT` until every item is done and ticked in
+`openspec/changes/update-telemetry/tasks.md`:
+
+- [ ] Re-read the gate review's findings and the fixes for them (consent tied to the address, no `workers.dev`, the
+  collector's allowlists and caps, the exact-header test, the Privacy group above Updates); decide anything open.
+- [ ] `strings target/release/photosquirrel | grep <hostname>` finds the address in the desktop binary, and
+  `strings target/release/photosquirrel-cli | grep <hostname>` finds nothing (the CLI never carries it).
+- [ ] The first real send, from a release candidate on your own machine, with the headers observed live (for
+  example through a request catcher you control, or `curl --trace-ascii` against the collector from the same
+  request): they are exactly the set the `scenario_telemetry_request_carries_no_identifiers` test asserts, and the
+  answers are `204` for a valid report and `400` for one with an extra field.
+- [ ] In the Cloudflare dashboard: Workers Logs off, no Logpush job, no `*.workers.dev` hostname for the Worker, and
+  the per-IP rate-limiting rule is active.
+- [ ] `docs/telemetry.md`, the README and the question card name the real hostname and say what is true about it.
+- [ ] ADR-0138 (crash backend) is accepted by you, or changed.
+
+### Release table of the collector
+
+The collector accepts only plausible app versions: those of `collector/releases.json` and a small margin above the
+highest one (see `docs/telemetry.md`, "What bounds the collector"). **In the release commit, before tagging**, add the
+new version to `released` in `collector/releases.json` and run `npm test` in `collector/`. A release that is not in
+the table is still accepted for the patch versions and the next minor within the margin, so a late edit does not
+silence reports, but a skipped edit for two releases in a row does.
 
 ### Retiring or moving it
 

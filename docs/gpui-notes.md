@@ -552,9 +552,8 @@ loads the details within the grace). Headless tests call `window.render_frame` t
   (loopback, nothing listens; the override is accepted in any build and gives a developer build a system value of
   `archive`). Also needed: the update question answered (settings `[updates] mode = "automatic"` in `--config-dir`)
   and a seeded library (`photosquirrel-cli --data-dir D demo`), or the card waits for the next start by design.
-- `--command shell::OpenSentDialog` opens "See exactly what is sent" before the first frame. The Privacy group is the
-  last block of Settings > General, below the fold at frame one: `PHOTOSQUIRREL_SETTINGS_PRIVACY_FIRST=1` draws it
-  first (dev only). A narrow capture needs `ui-state.json` in the data dir with a small `window`.
+- `--command shell::OpenSentDialog` opens "See exactly what is sent" before the first frame. The Privacy group is
+  the first block of Settings > General after the two scan settings, above Updates, so it shows at frame one. A narrow capture needs `ui-state.json` in the data dir with a small `window`.
 - A settings window left open while a headless test idles for days of app time re-renders on every tick and is very
   slow (minutes): open it after the idle loop, as `scenario_settings_reports_cannot_be_sent_yet` does.
 - Rows in the settings body below the fold are not `visible()` to `exists(..)`: assert through

@@ -535,6 +535,70 @@ telemetry host". `crates/ui-workspace/tests/network.rs` gains two scenarios: wit
 reports undecided or off, 48 hours of app time produce requests to the manifest address only; with health reports
 on, nothing happens in the first 60 s and every request is a report to the telemetry address.
 
+## Gate review fixes (2026-12-02)
+
+The gate review passed with fixes (no High finding; safe to ship with the empty address). What changed, and why.
+
+**Consent belongs to an address (M1).** `[telemetry]` gains `consent_endpoint`: the collector address the "on" (and
+crash "ask"/"always") was given for. A saved choice counts only while the build's address is that one and is not
+empty; otherwise "on" reads as undecided and crash reports as off ("off" always stands). So a settings file from a
+build with no address (where the switch could be turned on without effect) is not carried over when a later version
+sets an address, and a changed address asks again. One saved address covers both choices, so answering one question
+withdraws a stale answer to the other (`Telemetry::set_health_for` / `set_crash_for`). While this build has no
+address the switch and the crash choice are shown disabled with the "can't be sent yet in this version" text, so
+nobody can record an "on" that was never a real answer. Tests: `scenario_telemetry_consent_counts_only_for_the_address_it_was_given_for`
+(service), `scenario_telemetry_an_on_without_an_address_is_asked_again_when_one_exists`,
+`scenario_telemetry_an_on_given_for_another_address_is_asked_again`,
+`scenario_settings_reports_switch_is_disabled_while_there_is_no_address` (UI), and
+`scenario_settings_consent_is_kept_for_the_address_it_was_given_for` (settings file).
+
+**No workers.dev hostname (M2).** Checked on 2026-12-02 in the config schema shipped with the pinned Wrangler 4.170.0
+(`node_modules/wrangler/config-schema.json`; the documentation page was not fetched): `workers_dev` defaults to
+**true**, `preview_urls` to **false**. So the previous config would have put the Worker on
+`<name>.<account>.workers.dev` at the first deploy, contradicting its own comment. `collector/wrangler.jsonc` now sets
+`workers_dev: false` and `preview_urls: false`; the route is a documented owner step (`docs/releasing.md`).
+
+**What bounds the collector (M3).** The endpoint is public and the schema is published, so invented reports are
+possible; a client secret would ship in the binary. Bounds, in `collector/src/index.ts`:
+- Versions (`app`, `previous`, `target`) must be a final release of `collector/releases.json` or lie within a margin
+  above the highest one (the same minor with up to 3 more patches, or the next minor up to patch 3), with `-rc.N`,
+  N 1 to 20. The table is updated in the release commit before the tag (`docs/releasing.md`). The shared fixtures
+  carry the cases (`report-app-version-*`, `crash-app-version-far-future`, `report-rc-number-too-high`,
+  `report-target-version-far-future`, `report-previous-version-never-released`) and the Rust contract test applies
+  the same rule from the same table.
+- A crash `location` must have a shape the client rewrites to (`crates/`, `xtask/`, `<crate>-<semver>/...` from the
+  registry, `rustc/library/...`). The client's `valid_location` is the same rule now.
+- Crash rows are capped (`CRASH_ROW_LIMIT`, default 2000): a counter table (`limits`, migration 0002) is read on the
+  new-fingerprint path only, so a known fingerprint still counts and a full table costs one small read. A new
+  fingerprint beyond the cap is answered `429` (kept and retried by the client, dropped after 30 days) and not stored.
+- Writes per request: identical events of a report are merged into one write adding their number (at most 50
+  statements), a crash report writes at most two.
+
+*Poisoning and free-tier exhaustion, honestly.* Someone posting many valid reports from many addresses can use up
+the free plan's daily row writes (100,000) and make the collector answer errors until the next day; counts can be
+inflated by valid invented reports, so they are an indication, not a census. What bounds it: the allowlists keep the
+number of distinct rows small, the caps above bound the crash table, the per-address rate rule on the host limits
+volume per source, and `RETIRED` stops all senders. Nothing in it can reveal or alter an installation's data.
+
+**Honesty about the address (M4).** The card and "See exactly what is sent" say that the IP address is not stored
+and, in the words of `docs/telemetry.md`, that like any internet request it is visible to the network and to the
+collector's host while it travels. The `send.rs` module doc no longer says "no other header": the transport adds
+`Host`, `Content-Length`, `Accept: */*` and `Accept-Encoding: gzip`; `scenario_telemetry_request_carries_no_identifiers`
+asserts the exact set seen by a loopback server, and the first real send must show the same set (checklist in
+`docs/releasing.md`).
+
+**Smaller fixes.** L5: the dialog says crash reports are kept as a count per crash with one copy of the stack (no
+day), not "daily counts only". L6: the status bar says "Local only" only while update checks and reports are off, and
+its tooltip is true otherwise. L7: `crash::purge` deletes only the `*.json` files the app wrote in `crashes/`, and
+`PHOTOSQUIRREL_TELEMETRY_DIR` is honoured in developer builds only
+(`scenario_telemetry_crash_purge_deletes_only_the_files_the_app_wrote`). L8: a failed or rolled-back result without a
+reason is rejected by the collector as by the client (four shared invalid fixtures). L9: the update-request test
+compares against a golden request line and header list. L10: `tick` and `send_crash` do not hold the file lock during
+the request and re-check what the user did meanwhile (`scenario_telemetry_the_lock_is_not_held_during_the_request`).
+L11: a permanent `4xx` (not 408 or 429) drops that batch instead of retrying for 30 days
+(`scenario_telemetry_a_permanent_refusal_drops_the_batch_without_retrying`). L12: ADR-0138 names the real anchor
+function. L13: Settings > General shows Privacy above Updates.
+
 ## Risks / Trade-offs
 
 - **Trust.** Some users will read any telemetry code as a broken promise, whatever the default. Mitigated by the

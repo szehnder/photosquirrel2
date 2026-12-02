@@ -15,7 +15,7 @@ live. Requirements: the most privacy-preserving option, free tier, no vendor loc
 - **Own format, same collector as health reports** (`POST /v1/crash` on the telemetry hostname). The report holds:
   version, system fields, a fixed thread role, the panic's source location rewritten to a path inside the build tree
   (anything else is left out) and up to 64 stack frames. A frame inside PhotoSquirrel's own binary is written as a
-  signed offset from one fixed anchor function (`ps_crash_anchor`), so no platform-specific module code is needed;
+  signed offset from one fixed anchor function (`ps_telemetry::crash::anchor`), so no platform-specific module code is needed;
   frames elsewhere are written as `other` with no address. Never the panic message, memory, log lines or an identifier.
 - The collector stores counts per fingerprint (a hash of version, location and the top frames) and one copy of the
   stack. No IP address, no arrival time.

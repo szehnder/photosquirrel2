@@ -25,8 +25,16 @@ last 10 reports sent, and, before you opt in, an example built from your own sys
 clipboard. A report is sent exactly as shown.
 
 Reports go to one fixed address built into the app. **In this version that address is not set yet**: reports cannot
-be sent, nothing is queued, and Settings says so even if you turn them on. When a version that has an address ships,
-this page and the release notes name it.
+be sent, nothing is queued, the switch in Settings is shown disabled and says so. When a version that has an address
+ships, this page and the release notes name it. Your answer is saved together with the address it was given for: a
+later version with a different address asks you again instead of treating the old answer as yours, and an "on" saved
+by a version that had no address (it could not have been a real answer) is not carried over.
+
+**Your IP address is not stored. Like any internet request, it is visible to the network and to the collector's host
+while it travels.** The request carries a fixed small set of headers (listed in the test
+`scenario_telemetry_request_carries_no_identifiers`): the product name as user agent, `Content-Type: application/json`,
+`Content-Length`, `Host`, `Accept: */*` and `Accept-Encoding: gzip`, and nothing else: no cookie, no referrer and no
+authorization.
 
 ## Switching it off
 
@@ -109,6 +117,28 @@ keeps no arrival time. What is honest to say about IP addresses: any HTTPS reque
 network operators in between, and to the hosting provider that carries the request (Cloudflare, once the collector
 is deployed); the project never receives or stores it. A `410` answer from the collector tells the app to stop
 sending until a newer version.
+
+### What bounds the collector
+
+The collector is public and its schema is published, so anyone can post invented reports. A secret in the app would
+not help (it ships in the binary). What bounds the damage, all in `collector/src/index.ts` and checked by its tests:
+
+- A body is accepted only if it matches the schema exactly, and at most 16 KiB; everything else is `400` and dropped.
+- App, previous and target versions must be plausible: a final release of `collector/releases.json`, or a few patch
+  versions above the highest one or the next minor, or a release candidate numbered 1 to 20 of those. So the number
+  of distinct version values is a few dozen, not millions.
+- A crash location must have one of the shapes the app rewrites to: a workspace path (`crates/...`, `xtask/...`), a
+  registry crate (`name-1.2.3/...`) or the standard library (`rustc/library/...`). Nothing else is stored.
+- Crash rows are capped (2000 fingerprints by default). A new fingerprint beyond the cap is answered `429` and not
+  stored; a known one still counts. Health rows are bounded by the closed value sets and the plausible versions.
+- A request writes at most 50 rows (identical events of one report are one write that adds their number), and a crash
+  report writes at most two.
+
+What this does not prevent: someone who posts many valid reports from many addresses can still use up the free
+tier's daily row writes (100,000 on Cloudflare's free plan) and make the collector answer errors for the rest of
+the day; the apps then drop or retry later and nothing else breaks. Counts can also be inflated by invented valid
+reports, so they are an indication, not a census. The per-address rate-limiting rule on the host and the caps above
+are the limits; a paid plan or a different host is the next step if it ever matters.
 
 Downloads of releases are counted by GitHub and read by the project from GitHub's public data
 (`cargo xtask release-stats`). That needs nothing from the app.

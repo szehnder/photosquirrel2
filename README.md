@@ -148,8 +148,10 @@ and **See exactly what is sent**: the exact report waiting, the last 10 sent, an
   memory or a file name; with *ask*, the whole report is shown first.
 - **Forcing it off.** `PHOTOSQUIRREL_TELEMETRY=0` or `DO_NOT_TRACK=1` in the environment turns both off. The
   command-line program, the update helper and developer builds never send reports.
-- **This version has no collector address yet**, so it records and sends nothing even if you turn reports on, and
-  Settings says so.
+- **This version has no collector address yet**, so it records and sends nothing: the switches in Settings are
+  disabled and say so. An answer is saved together with the address it was given for, so a later version with an
+  address asks you again. Your IP address is not stored (like any internet request it is visible to the network and
+  to the collector's host while it travels).
 
 ### Requirements
 
