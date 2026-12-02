@@ -19,6 +19,13 @@ The application SHALL NOT record or send any health event while health reports a
 - **WHEN** an update is installed while health reports are off, and the user then turns health reports on
 - **THEN** the queue holds no event about that earlier update
 
+### Requirement: Reports wait for a collector address
+The application SHALL hold the telemetry address as one named constant. While it is unset, the application SHALL record nothing it would send and SHALL send nothing, even when health reports are on, and Settings SHALL say that reports cannot be sent yet in this version. Developer builds SHALL NOT use the built-in address.
+
+#### Scenario: No address means no reports
+- **WHEN** health reports are on, the telemetry address is unset and the application runs for 48 hours of app time with the telemetry transport recorded
+- **THEN** no event is queued, no request was made, and the Privacy group says reports cannot be sent yet in this version
+
 ### Requirement: Health-report question asked once and separately
 The application SHALL ask the health-report question at most once, as a card of its own. The card SHALL NOT appear in onboarding, nor in a session in which the update question was shown, nor before the update question is answered. Neither answer SHALL be preselected or focused. "Share anonymous reports" SHALL set health reports on and "No thanks" off. Closing the card without an answer SHALL set off.
 
@@ -89,9 +96,20 @@ A report SHALL NOT contain any user, device, installation, session or report ide
 - **WHEN** two fake installations with different user names, data directories, locales, time zones and catalogs record the same events on the same day
 - **THEN** their reports are byte-identical
 
+#### Scenario: Rollout seed and bucket never appear
+- **WHEN** an installation with a rollout seed and bucket on the beta channel records and sends reports
+- **THEN** neither the seed, the bucket nor the channel appears in any queued or sent byte
+
 #### Scenario: Canary strings never appear
 - **WHEN** an installation whose user name, host name, data directory, source paths and photo names contain a canary string runs a scan, an export and an update with health reports on
 - **THEN** no queued or sent byte contains the canary
+
+### Requirement: Update requests are unchanged
+Health reports SHALL NOT change any update request. An update check, download or manifest request SHALL be byte-for-byte the same with health reports on, off or undecided, and SHALL NOT carry the rollout seed or bucket.
+
+#### Scenario: Update request unchanged by reports
+- **WHEN** the same update check runs against a recording server with health reports on and again with them off
+- **THEN** both requests have the same method, path, headers and body
 
 ### Requirement: Daily batch
 With health reports on, the application SHALL send queued events in one report, no earlier than 60 seconds after start and at most once per 24 hours across restarts, with up to one hour of random delay. A report SHALL hold at most 50 events and 16 KiB. With an empty queue nothing SHALL be sent. Recording and sending SHALL never run on the interface thread and SHALL NOT delay quitting.
@@ -155,6 +173,13 @@ Only the desktop application of a release build SHALL record or send health even
 - **WHEN** health reports are on and a developer build of the application runs for 48 hours of app time, and the CLI runs a scan and `update check`
 - **THEN** no telemetry request was made by either
 
+### Requirement: Closed report schema
+Reports SHALL be built only from closed types and checked by a strict parser that rejects every field or value outside the published schema. A report SHALL never carry a field the schema does not name.
+
+#### Scenario: Extra field rejected by the client schema
+- **WHEN** the strict parser reads a report with one extra field, and one with an unlisted value
+- **THEN** it rejects both, and accepts every report of the shared fixtures
+
 ### Requirement: Collector keeps counts only
 The project's collector SHALL accept a report only when it matches the published schema exactly, rejecting unknown fields and values. It SHALL store only daily counts per combination of documented values. It SHALL NOT store or log the sender's IP address, request headers, the raw report or the time of arrival, and SHALL NOT set cookies.
 
@@ -176,6 +201,13 @@ The project's collector SHALL accept a report only when it matches the published
 #### Scenario: GitHub unavailable
 - **WHEN** the command runs and GitHub answers with an error or a rate limit
 - **THEN** it exits non-zero, names the cause and leaves the report unchanged
+
+### Requirement: Stats workflow waits for its branch
+The scheduled stats workflow SHALL run no privileged step and push nowhere until the `stats` branch exists. While it is absent the write job SHALL end successfully with a notice naming the owner step. The write job SHALL run no cargo command.
+
+#### Scenario: Stats branch absent is a no-op
+- **WHEN** the workflow file is checked
+- **THEN** the write job has no cargo step, tests for the branch before pushing and ends with a notice when it is absent
 
 ### Requirement: Published statement of what is sent
 The README and `docs/telemetry.md` SHALL state what the application sends by default (nothing but the update check the user allowed), what it sends after each opt-in, where it goes, what the collector keeps, and how to turn it off. Release notes of the first version with health reports SHALL say that they are off unless turned on.
@@ -204,6 +236,10 @@ With crash reports set to ask, the application SHALL show a stored crash report 
 #### Scenario: Nothing sent until the user says so
 - **WHEN** crash reports are set to ask, the application panics, is started again, and the user chooses "Don't send"
 - **THEN** no request was made, the report is deleted, and the next start shows no card
+
+#### Scenario: At most five crash reports a day
+- **WHEN** crash reports are set to always and eight reports are stored
+- **THEN** five are sent that day and the rest wait for the next day or the 30-day limit
 
 #### Scenario: Send transmits the shown bytes
 - **WHEN** the user chooses "Send" on the card with a recording server

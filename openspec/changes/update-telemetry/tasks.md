@@ -1,6 +1,6 @@
 # Tasks
 
-**Draft (2026-11-10), not scheduled.** Builds on `auto-updates` (archived first). Takes **ADR-0130** (opt-in
+**Built 2026-12-01** on main after `auto-updates` and `staged-rollout`. Takes **ADR-0130** (accepted), **0137** (crate) and **0138** (crash backend) (opt-in
 anonymous telemetry, amends ADR-0029). Settings file v4 -> v5. **No catalog migration.** Three stages: sections 2
 (stage 0), 3-8 (stage 1) and 9 (stage 2) can ship in separate releases, in that order. Tests never touch real user
 folders or the real telemetry host: they use `tempfile` dirs, fake installations and a recording or loopback
@@ -8,21 +8,21 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
 
 ## 1. Decisions (before any code)
 
-- [ ] 1.1 Owner: read `proposal.md`, `design.md` and ADR-0130, answer design.md's seven open questions, and record
+- [x] 1.1 Owner (answered by the commissioning brief, 2026-12-01; recorded in design.md "Decisions taken"): read `proposal.md`, `design.md` and ADR-0130, answer design.md's seven open questions, and record
   the answers in design.md. If an answer changes a requirement, update the delta specs first. Then set ADR-0130 to
   `accepted` and add its row to `docs/adr/README.md`. Verify: ADR-0130 reads `Status: accepted`, the index lists it,
   and `openspec validate update-telemetry --strict` passes.
-- [ ] 1.2 Write the ADR for the `ps-telemetry` crate boundary and its dependencies (next free number), as
+- [x] 1.2 (ADR-0137, accepted) Write the ADR for the `ps-telemetry` crate boundary and its dependencies (next free number), as
   `proposed`, from design D9. Owner: accept it. Verify: the file exists, is indexed and reads `Status: accepted`.
-- [ ] 1.3 Re-verify every free-tier limit, price and vendor behaviour in design D2, D7 and D8 against the vendors'
+- [x] 1.3 (design.md D7, checked 2026-12-01; unverifiable items are marked) Re-verify every free-tier limit, price and vendor behaviour in design D2, D7 and D8 against the vendors'
   current pages (Cloudflare Workers, D1 and Analytics Engine; Aptabase; PostHog; Sentry; GitHub's API rate limit and
   its rule for pausing scheduled workflows). Replace the numbers in design.md with dated ones, and change the
   recommendation if a limit moved enough to matter. Verify: design.md's tables carry a "checked on <date>" note and
   no "to re-verify" remains.
-- [ ] 1.4 Owner: choose the telemetry hostname (design D7), put the domain's DNS on Cloudflare, and create the
+- [ ] 1.4 Owner (ready for the owner: the client's `BUILT_IN_ENDPOINT` is empty until you decide): choose the telemetry hostname (design D7), put the domain's DNS on Cloudflare, and create the
   Cloudflare account. Record the hostname in design.md and ADR-0130. Verify: `dig +short <hostname>` answers, and
   design.md names it.
-- [ ] 1.5 Rebase the `app-shell` "Quiet start" delta on the requirement text in `openspec/specs/app-shell/spec.md`
+- [x] 1.5 Rebase the `app-shell` "Quiet start" delta on the requirement text in `openspec/specs/app-shell/spec.md`
   as it is then, keeping every existing scenario. Verify: `openspec validate update-telemetry --strict`, and a diff
   of the delta against the archived requirement shows only the added clause and the two added scenarios.
 
@@ -41,7 +41,7 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
   second job that runs no cargo, holds `contents: write` and appends to `release-stats.csv` on the orphan branch
   `stats`. Verify: a manual `workflow_dispatch` run adds one day's rows to the branch, and the workflow file's
   write job contains no `cargo` step (an xtask check like the one for the release job).
-- [ ] 2.5 Owner: create the `stats` branch with a README that carries the limits text, and protect `main` from the
+- [ ] 2.5 Owner (ready: `git switch --orphan stats && git commit --allow-empty -m 'stats branch' && git push origin stats`, then protect `main` from the workflow token; the workflow no-ops until then): create the `stats` branch with a README that carries the limits text, and protect `main` from the
   workflow's token. Verify: the branch exists and a push to `main` with that token is refused.
 
 ## 3. Stage 1: schema, settings and reason classes
@@ -128,7 +128,7 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
   `ps-telemetry` test read the same fixture folder and both pass.
 - [ ] 6.3 CI: a collector test job in `ci.yml`, and a deploy workflow that runs only from a tag in a protected
   environment `telemetry-collector`. Verify: the test job is green, and a deploy from a branch is refused.
-- [ ] 6.4 Owner: create the D1 database and the environment secrets, deploy, switch Workers logs and Logpush off,
+- [ ] 6.4 Owner (ready: commands in docs/releasing.md "Telemetry collector"): create the D1 database and the environment secrets, deploy, switch Workers logs and Logpush off,
   add a per-IP rate-limit rule, and bind the hostname. Verify: a `curl` POST of the documented example answers
   `204`, a POST with an extra field answers `400`, and the Cloudflare settings page shows logging off.
 - [ ] 6.5 `cargo xtask telemetry-report --out <csv>`: read the counts through Cloudflare's API with an owner token
@@ -142,7 +142,7 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
 - [ ] 7.2 `packaging/release-notes.md`: a "Privacy" paragraph for the first version with health reports, leading
   with "off unless you turn it on". `docs/releasing.md`: the collector runbook (deploy, retire with `410`, read the
   report). Verify: the release dry run renders the paragraph, and the runbook's commands were run once.
-- [ ] 7.3 Owner: read the README bullet, `docs/telemetry.md` and the card text as a user would, and approve the
+- [ ] 7.3 Owner (ready for the owner): read the README bullet, `docs/telemetry.md` and the card text as a user would, and approve the
   wording. Verify: the owner's approval is noted here with a date.
 
 ## 8. Stage 1: verification

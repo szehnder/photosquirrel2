@@ -28,6 +28,10 @@ The General section of the settings window SHALL include a Privacy group, separa
 - **WHEN** the settings window opens with health reports off and no report ever sent
 - **THEN** the Privacy group shows the switch off, "Nothing has been sent", "See exactly what is sent" and crash reports "Off"
 
+#### Scenario: Reports cannot be sent yet
+- **WHEN** the settings window opens in a build whose telemetry address is unset, with health reports on
+- **THEN** the Privacy group says reports cannot be sent yet in this version
+
 #### Scenario: Search finds the privacy settings
 - **WHEN** the user types "telemetry" in the settings search
 - **THEN** the health-report switch and the crash-report choice are shown

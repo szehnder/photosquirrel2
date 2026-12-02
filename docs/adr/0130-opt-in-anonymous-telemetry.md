@@ -1,7 +1,7 @@
 # 0130. Opt-in anonymous telemetry: health reports and crash reports are separate choices, off by default, with a fixed public schema (amends 0029)
 
-- Status: proposed
-- Date: 2026-11-10
+- Status: accepted
+- Date: 2026-11-10 (accepted 2026-12-01)
 - Deciders: maintainers
 
 ## Context
@@ -32,9 +32,14 @@ public schema lists.
   or settings other than the update mode.
 - **Transparency:** Settings shows the exact bytes waiting to be sent and the last reports sent, and an example
   before the opt-in.
-- **Delivery:** at most one small HTTPS `POST` a day to one built-in hostname the project controls, not before 60 s
+- **Delivery:** at most one small HTTPS `POST` a day to one built-in address (a single named constant) on a hostname the project controls, not before 60 s
   after start, no redirects, no cookies. Failures are silent. The collector stores daily counts only and no IP
   address. Only the release desktop app sends; the CLI and developer builds never do.
+- **No address, no reports:** while the built-in address is unset (as in the version that introduced this ADR: the
+  owner binds the hostname later), the app records nothing it would send and sends nothing, even if the user turned
+  reports on, and Settings says reports cannot be sent yet in this version. The address is never invented in code.
+- **Asked once, with no default:** one card, never in onboarding and never in the session that showed the update
+  question; neither button is preselected and closing it means no.
 - **Crash reports** hold a source location inside PhotoSquirrel's code and stack offsets, never the panic message or
   a memory dump, and with `ask` are shown in full before each send.
 
@@ -68,10 +73,10 @@ an update check carries nothing about the user both still hold unchanged.
   classes and trends, not exact rates. A version that cannot start at all never reports.
 - The project runs a small collector and needs a hostname it controls. Because the hostname is the project's, the
   backend behind it can change without a client release.
-- A new I/O crate behind the facade holds the queue and the sender (its own ADR when the change is picked up). The UI
+- A new I/O crate behind the facade holds the queue and the sender ([0137](0137-ps-telemetry-crate.md)). The UI
   crates still link no HTTP client, and there is still no tokio outside `ps-llm`.
 - Crash reports need symbol files kept per release outside the packages, which stay stripped (ADR-0030). The crash
-  backend is a later, separate ADR.
+  backend and the symbol files are [0138](0138-crash-reports-use-the-projects-own-collector.md).
 - A privacy statement is needed wherever the app is distributed commercially. Opt-in consent and anonymous counts
   keep that statement short.
 
@@ -79,3 +84,9 @@ an update check carries nothing about the user both still hold unchanged.
 An event, field or identifier beyond the published schema is wanted; a third party would receive reports directly
 from the app; or the opt-in rate is too low for the reports to say anything, in which case the answer is a better
 question, never a default of on.
+
+## Acceptance (2026-12-01)
+The owner asked for the change to be built, and answered the draft's open questions: one-time card with no default;
+build the collector (own Cloudflare Worker, counts only), the hostname is bound later; events are update outcomes
+plus `active_day`, with `update_mode` kept inside `active_day`; stage 0's CSV lives on an orphan `stats` branch;
+stage 2 (crash reports) is part of the change. They are recorded in the change's `design.md`.

@@ -2,7 +2,7 @@
 
 ## Context
 
-See proposal.md for the motivation. The state this design starts from (checked 2026-11-10, after `auto-updates`):
+See proposal.md for the motivation. The state this design starts from (re-based 2026-12-01 on main, after `auto-updates` and `staged-rollout` were archived):
 
 - **The promises.**
   - README: "No telemetry. The app sends nothing about you or your photos anywhere: no analytics and no crash
@@ -25,10 +25,44 @@ See proposal.md for the motivation. The state this design starts from (checked 2
 
   So every outcome worth counting already exists as a typed value at the moment it is recorded. Nothing has to be
   parsed out of text, and the text must never be sent.
+- **Staged rollout (ADR-0131, on main).** `updates.channel` (stable or beta), a per-installation rollout seed and bucket kept in `state.json` (`rollout_seed`), and on the beta channel two manifest GETs. The seed and bucket are never sent, and **never appear in a report**: a test proves it. Settings > General > Updates already exists; the Privacy group is a separate group below it. The README "What a check sends" text is unchanged.
 - **Releases.** 8 packages plus `update-manifest.json` per GitHub release. `PhotoSquirrel-<v>-macos-universal
   .app.tar.gz` is fetched only by the updater; every other package is also a first-install download.
 - **Build.** `[profile.dist]` has `debug = false` and `strip = "symbols"` (ADR-0030). `ureq` 3 with rustls and the
-  platform verifier is already linked through `ps-update` (ADR-0127). Settings are at version 4.
+  platform verifier is already linked through `ps-update` (ADR-0127). Settings are at version 4 (`[updates]` has `mode`, `prompt_dismissals`, `channel`).
+
+## Decisions taken
+
+Taken by the owner on 2026-12-01 (the draft's open questions, answered when the change was commissioned):
+
+1. **Ask once.** A one-time card with no default: neither button preselected, closing means no, never in onboarding,
+   never in the session that showed the update question.
+2. **Collector: build it.** An own Cloudflare Worker (counts only, strict schema validator, D1), with tests in the
+   Workers test runtime that need no account, and a deploy workflow that runs only from a tag in the protected
+   environment `telemetry-collector`. The owner creates the Cloudflare account and binds a hostname **later**
+   (tasks 1.4 and 6.4 stay owner tasks). **Until then no hostname exists**: the client holds the endpoint as one named
+   constant (`ps_telemetry::BUILT_IN_ENDPOINT`) that is empty in this change. With it unset the client records nothing
+   it would send and sends nothing, even if the user turned reports on, and Settings says reports cannot be sent yet
+   in this version. No domain is invented or hard-coded; the owner chooses it.
+3. **Events:** update outcomes plus `active_day`, the fixed list of D4. `update_mode` stays inside `active_day`.
+   Stage 0's CSV lives on an orphan `stats` branch; the workflow and `cargo xtask release-stats` are built, the owner
+   creates and protects the branch (task 2.5), and the workflow does nothing, with a clear message, while the branch
+   is absent.
+4. **Stage 2 is part of this change**, with a separate switch `telemetry.crash_reports` (off, ask, always), built per
+   D8, with ADR-0138 for the backend (own collector; the owner may overturn it).
+
+Consequences recorded while building (deviations from the draft, with reasons):
+- *The CLI links `ps-telemetry` through `ps-service`* (D9 said it would not link it at all). The CLI already needs
+  `ps-service`; a cargo feature does not hold under workspace feature unification. The rule is behavioural and
+  checked: no CLI source names the crate or the service, and only a release desktop build sends (ADR-0137).
+- *Crash stacks use an anchor-relative offset* instead of per-module load addresses (ADR-0138): portable, no
+  platform-specific code, nothing about the user.
+- *The panic location is rewritten by a strict allowlist* (workspace path, registry crate path, Rust standard
+  library path; anything else is left out) instead of a `--remap-path-prefix` build change, so the packaged build
+  does not change at all.
+- *Symbols come from a separate `dist-symbols` build* (`cargo xtask symbols`) and the packaging path is untouched, so
+  package size, cold start and the release pipeline cannot move. Wiring the symbols build into `release.yml` is an
+  owner-reviewed step (task 9.3).
 
 ## Goals / Non-Goals
 
@@ -79,13 +113,13 @@ downloads per package kind and the daily manifest fetches.
 **The schedule.** A workflow `stats.yml` runs daily at an off-peak minute:
 1. A job with a read-only token builds xtask and produces the new rows as an artifact.
 2. A second job, which runs no cargo, appends them to `release-stats.csv` on an orphan branch `stats` and pushes.
-   It is the only job with `contents: write`, and branch protection keeps it away from `main`. This is the same
+   It is the only job with `contents: write`, and branch protection keeps it away from `main`. Until the owner creates the `stats` branch the job finds it absent (`git ls-remote`), prints a notice naming the owner step and ends successfully without pushing. This is the same
    split as the release job (the job that holds a write token compiles nothing).
 
 **What the numbers mean.**
 - `update-manifest.json`: each scheduled check is one fetch of the latest release's manifest (ADR-0124), so its
   daily increase approximates "installations with updates on that ran today". It is an upper bound: manual checks,
-  the release round trip, mirrors and bots also fetch it. Task 2.1 confirms that a fetch through
+  the release round trip, mirrors and bots also fetch it. Task 2.1 confirms (the GitHub docs do not say) that a fetch through
   `releases/latest/download/` raises the asset's `download_count`; if it does not, this signal does not exist and the
   report says so.
 - `...macos-universal.app.tar.gz`: only the updater downloads it, so its count is "macOS self-updates that reached
@@ -96,7 +130,7 @@ downloads per package kind and the daily manifest fetches.
 - A download is not an installation, and an installation is not a successful update or a working app.
 - Counts include bots, mirrors, CI and repeated downloads. GitHub does not document how it counts.
 - Nothing here shows a failure, an OS version or a rollback.
-- GitHub disables scheduled workflows in repositories with no recent activity (60 days, to re-verify). A gap in the
+- GitHub disables scheduled workflows in public repositories with no activity for 60 days (verified 2026-12-01). A gap in the
   rows only loses resolution, because the counts are totals.
 
 Alternatives considered:
@@ -128,7 +162,7 @@ value fails validation for that key and behaves as `off`.
 
 Rules, each a spec scenario:
 - Never in onboarding, never before the update question is answered, and never in a session in which the update
-  question was shown. The earliest moment is therefore the second start. A first-time user is asked one thing at a
+  question was shown. The earliest moment is therefore the second start. "The session showed the update question" is decided at start: the update mode was undecided then. A first-time user is asked one thing at a
   time, and the two questions cannot be read as one.
 - The two buttons have equal weight. Neither is focused, so Enter or Space cannot answer it by accident.
 - Closing the card is "No thanks". Unlike the update card it never comes back.
@@ -136,8 +170,7 @@ Rules, each a spec scenario:
 
 *Improvement on the brief:* the brief said "off by default, never bundled". This adds *when* it may be asked
 (not together with the update question, not on first launch), that the card has no default button, and that
-dismissing equals no. The owner may still prefer no card at all, with the switch only in Settings: see Open
-questions.
+dismissing equals no. The owner chose the card (decision 1).
 
 **Overrides.** `PHOTOSQUIRREL_TELEMETRY=0` or `DO_NOT_TRACK=1` in the environment force both choices off for that
 process without changing the settings file. The Privacy group shows the reason and disables the switches.
@@ -244,7 +277,7 @@ min, drawn per attempt). The 24 hours count from the last *attempt*, not the las
 causes more than one request a day. Nothing is sent at quit.
 
 **Request.**
-- `POST https://<telemetry host>/v1/report`, body the report, `Content-Type: application/json`, `User-Agent:
+- `POST <built-in endpoint>/v1/report` (the endpoint constant is empty until the owner binds a hostname; unset means no recording and no sending), body the report, `Content-Type: application/json`, `User-Agent:
   PhotoSquirrel`. No cookie jar, no query string, no other header.
 - HTTPS with rustls and the platform verifier, `HTTPS_PROXY` honoured, as for updates.
 - No redirects at all. Connect 15 s, total 30 s. The response body is read to 1 KiB and ignored.
@@ -292,15 +325,15 @@ and speaks the project's own tiny format. What stands behind the name can then c
 or a vendor, by changing DNS or the collector, without shipping a client. Shipped clients that never update keep
 working, or are told to stop with `410`.
 
-**Options compared.** Limits and prices are from memory as of 2026 and **must be re-verified** (task 1.3).
+**Options compared.** Limits and prices were re-verified on 2026-12-01 (see below the recommendation).
 
-| Option | Free tier (to re-verify) | Cost of outgrowing it | Privacy posture | Role here |
+| Option | Free tier (verified 2026-12-01) | Cost of outgrowing it | Privacy posture | Role here |
 |---|---|---|---|---|
 | GitHub only (stage 0) | free; API rate limits only | nothing to outgrow | no new data flow at all | always on |
-| Own collector: Cloudflare Worker + D1 | Workers: about 100k requests/day. D1: about 5 GB, about 100k row writes/day | Workers Paid, about US$5/month, then per use | project's own code; counts only; Cloudflare carries the request and sees the IP in transit | **recommended** |
+| Own collector: Cloudflare Worker + D1 | Workers: 100k requests/day. D1: 5 GB, 100k row writes/day | Workers Paid, about US$5/month, then per use | project's own code; counts only; Cloudflare carries the request and sees the IP in transit | **recommended** |
 | Same Worker + Analytics Engine | included allowance; about 3 months retention | part of Workers Paid | one timestamped data point per event; sampled when queried | fallback if D1 writes run out |
-| Aptabase (open source, AGPL) | cloud: about 20k events/month | paid plans by volume; self-hosting needs a server with ClickHouse | privacy-first, no device ID; its SDK adds locale and a session ID; unique counts from a daily salted hash of IP and user agent | a possible backend *behind* the collector, not linked into the app |
-| PostHog | cloud: about 1M events/month | per event beyond that | built for per-person analytics; wants a `distinct_id`; IP capture and GeoIP on unless disabled | only if product analytics is ever wanted, behind the collector |
+| Aptabase (open source, AGPL) | cloud: 20k events/month | paid plans by volume; self-hosting needs a server with ClickHouse | privacy-first, no device ID; its SDK adds locale and a session ID; unique counts from a daily salted hash of IP and user agent | a possible backend *behind* the collector, not linked into the app |
+| PostHog | cloud: 1M events/month | per event beyond that | built for per-person analytics; wants a `distinct_id`; IP capture and GeoIP on unless disabled | only if product analytics is ever wanted, behind the collector |
 | Self-hosted on a VPS | none | about US$5/month and upkeep | full control | not while free matters |
 
 Also looked at: TelemetryDeck (privacy-first, a free tier, HTTP ingest; it expects a hashed user ID), Plausible,
@@ -322,6 +355,36 @@ non-commercial use).
 - `cargo xtask telemetry-report` reads the counts through Cloudflare's API with an owner token and writes the same
   kind of CSV as stage 0. The Cloudflare dashboard is not needed.
 
+
+**Verified on 2026-12-01** (official pages read through a fetch tool; the summaries are second-hand, so figures are
+as read, not audited; "NOT VERIFIED" means no official page confirmed it):
+
+| Fact | Value | Source page |
+|---|---|---|
+| Workers Free | 100,000 requests/day (reset 00:00 UTC); 10 ms CPU per request; 50 subrequests | developers.cloudflare.com/workers/platform/limits |
+| D1 Free | 5 GB per account, 500 MB per database; 100,000 rows written/day; 5 million rows read/day; 10 databases; over the limit it errors, it does not bill | developers.cloudflare.com/d1/platform/pricing, /limits |
+| Analytics Engine | not paid-only: Workers Free gets 100,000 data points written and 10,000 queries per day; retention 3 months; billing noted as suspended | developers.cloudflare.com/analytics/analytics-engine/pricing |
+| Workers Logs | **on by default for new Workers** (3 days retention on Free); `observability.enabled = false` is the inverse of the documented key but not shown on the page; `observability.logs.invocation_logs = false` is documented | developers.cloudflare.com/workers/observability/logs/workers-logs |
+| Client IPs in logs / Logpush on Free | NOT VERIFIED | |
+| WAF rate limiting (Free) | 1 rule, counting by IP, period 10 s, mitigation 10 s, fields Path and Verified Bot only | developers.cloudflare.com/waf/rate-limiting-rules |
+| Workers Paid | US$5/month minimum; 10 million requests, 50 million D1 rows written, 5 GB D1 included | developers.cloudflare.com/workers/platform/pricing |
+| workers.dev | free, for hobby use; default-library User-Agents are blocked (error 1010) so the client sends `PhotoSquirrel`; a custom domain can be added later (not stated outright) | developers.cloudflare.com/workers/configuration/routing/workers-dev |
+| GitHub API, unauthenticated | 60 requests/hour | docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api |
+| Scheduled workflows, public repo | disabled after 60 days with no repository activity | docs.github.com/en/actions (disabling and enabling a workflow) |
+| `download_count` for `releases/latest/download/` fetches | NOT VERIFIED (undocumented); task 2.1 checks it | |
+| Aptabase | cloud free 20,000 events/month; AGPLv3 server, self-hostable; MIT SDKs | aptabase.com/pricing |
+| PostHog | 1,000,000 events and 100,000 exceptions per month free (read through a search summary, lightly verified) | posthog.com/pricing |
+| Sentry Developer (free) | 5,000 errors, 1 user, 30 days; "per month" not stated | sentry.io/pricing |
+| GlitchTip | hosted free 1,000 events/month; self-host listed, licence NOT VERIFIED | glitchtip.com/pricing |
+| Bugsink | self-host free; licence NOT VERIFIED | bugsink.com |
+| Worker tests with no account | `@cloudflare/vitest-plugin` 1.10.2 (renamed from `@cloudflare/vitest-pool-workers`, deprecated), peer `vitest ^4.1 or ^5`, wrangler 4.x needs Node >= 22.12; tests run in local workerd with simulated D1 | developers.cloudflare.com/workers/testing/vitest-integration |
+| Deploy | `cloudflare/wrangler-action@v4` with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; token from the "Edit Cloudflare Workers" template | developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions |
+
+What this changes: nothing in the recommendation. Two consequences are built in: the Worker config switches
+`observability` off explicitly **and** the runbook has the owner confirm in the dashboard that logs are off (the
+config key's effect is not documented on the page), and the collector never reads headers, so whatever Cloudflare
+keeps about the request in transit is outside the project's data. The client sends the user agent `PhotoSquirrel`.
+
 **Capacity.** At two to three events per installation per day, 100k row writes are about 40,000 reporting
 installations a day. Well before that, the project has either revenue or a reason to pay US$5.
 
@@ -334,7 +397,7 @@ would be worthless in an open-source app. The strict schema limits what can be s
 cap and a per-IP edge rate limit (Cloudflare's free rule; the project stores nothing from it) limit volume, and the
 report reader treats sudden jumps as noise. The numbers guide attention; they are not accounting.
 
-**Without a domain.** A free `*.workers.dev` name works, but it is Cloudflare's name, so moving away would need a
+**Without a domain.** Decision 2: the constant stays empty until the owner chooses. A free `*.workers.dev` name works, but it is Cloudflare's name, so moving away would need a
 client release and would strand old clients. A domain costs about US$10-15 a year and is the only part of this
 change that is not free. Commercialising needs one anyway. Recommended: buy it first (task 1.4).
 
@@ -392,13 +455,13 @@ and at most 5 are sent a day so that a crash loop cannot flood the collector.
 - `cargo xtask symbolicate <report.json>` resolves offsets on the owner's machine with `addr2line`-style tooling.
   Symbols and source never go to a third party.
 
-**Options compared** (to re-verify, task 9.1):
+**Options compared** (verified 2026-12-01, task 9.1; the decision is ADR-0138):
 
-| Option | Free tier (to re-verify) | Symbolication | Privacy posture | Role here |
+| Option | Free tier (verified 2026-12-01) | Symbolication | Privacy posture | Role here |
 |---|---|---|---|---|
 | Own format to the same collector | within D7's limits | offline, with kept symbol files | the report is the few fields above, shown in full | **recommended first** |
-| Sentry (hosted) | Developer plan: one user, about 5k errors/month | upload debug files to Sentry | the SDK's defaults collect device context and a server name; needs careful scrubbing | a backend behind the collector if triage tooling is wanted |
-| GlitchTip (open source, Sentry-compatible) | small hosted free tier; or self-host | limited | as Sentry's protocol, own server possible | alternative backend |
+| Sentry (hosted) | Developer plan: one user, 5,000 errors, 30 days | upload debug files to Sentry | the SDK's defaults collect device context and a server name; needs careful scrubbing | a backend behind the collector if triage tooling is wanted |
+| GlitchTip (Sentry-compatible) | hosted free 1,000 events/month; or self-host | limited | as Sentry's protocol, own server possible | alternative backend |
 | Bugsink (self-hosted, Sentry-compatible) | self-host only | limited | own server | alternative backend |
 
 The collector stores crash reports as counts per fingerprint (a hash of `app`, `location` and the top frames) plus
@@ -498,17 +561,9 @@ on, nothing happens in the first 60 s and every request is a report to the telem
   release without the card. Nothing on users' machines needs cleaning up beyond the small `telemetry` folder.
 - Stage 2 is a later release, after stage 1's gate.
 
-## Open questions (for the owner)
+## Open questions
 
-1. **Ask or not.** A one-time card with no default (this design), or no card and only the switch in Settings? The
-   second is purer and will collect almost nothing.
-2. **The hostname.** Which domain? Without one, accept a `workers.dev` name and the lock-in, or wait?
-3. **Collector.** The own Worker with counts only (recommended), or a vendor for its dashboard, behind the
-   hostname?
-4. **`active_day`.** Keep it (adoption by version and system), or restrict stage 1 to update outcomes only?
-5. **`update_mode` in `active_day`.** It shows how many users have updates off. Keep, or drop as too curious?
-6. **Stage 2.** Part of this change, its own change, or not at all?
-7. **Where stage 0's CSV lives.** An orphan `stats` branch (this design) or a separate private repository?
+All seven were answered on 2026-12-01 (see "Decisions taken"): 1 one-time card with no default; 2 own Worker, hostname bound later (empty constant until then); 3 own Worker; 4 keep `active_day`; 5 keep `update_mode`; 6 stage 2 is part of this change; 7 orphan `stats` branch.
 
 ## Verification
 

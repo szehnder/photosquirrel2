@@ -1,8 +1,7 @@
 # Proposal
 
-> **Draft, written 2026-11-10 to be picked up later.** It stands alone: read this file, `design.md` and ADR-0130
-> (`proposed`). It builds on `auto-updates` (0.4.0) and assumes that change is archived. Every free-tier limit and
-> price in `design.md` was written from memory and MUST be re-verified when the change is picked up (task 1.3).
+> **Drafted 2026-11-10, re-based on main and built 2026-12-01.** Read this file, `design.md` (see "Decisions taken")
+> and ADR-0130 (accepted), 0137, 0138. Free-tier limits were re-verified on 2026-12-01.
 
 ## Why
 
