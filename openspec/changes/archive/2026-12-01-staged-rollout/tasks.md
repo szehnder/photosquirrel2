@@ -87,12 +87,13 @@ outward-facing (tags, releases, the signing environment) and are left for the ow
   (headless `#[gpui_kit::test]`), and `cargo xtask tokens`.
 - [x] 4.3 The notice for an installed withdrawn version, once per version (`state.withdrawn_noticed`), with the
   existing guarded "Go back". Verify: `scenario_app_updates_installed_withdrawn_version_shows_a_notice`.
-- [ ] 4.4 `cargo xtask screenshot` of the Updates group on each channel and of the withdrawn notice, in both
+- [x] 4.4 `cargo xtask screenshot` of the Updates group on each channel and of the withdrawn notice, in both
   themes. Verify: the screenshots are reviewed by an agent that did not write the UI.
   Captured on 2026-12-01 with `cargo xtask screenshot` (Settings > General > Updates on stable and beta, the
   withdrawn notice, light and dark; saved under `target/agent-review/screenshots/staged-rollout/`, not
   committed). The review by an agent that did not write the UI is left to the gate review.
 
+  Done: reviewed by the gate reviewer (light and dark, both channels, the withdrawn notice and the beta question); two layout/contrast faults in the beta panel fixed in 841fd5f. Screenshots are the owner's to approve and are not committed.
 ## 5. xtask and the release workflow
 
 - [x] 5.1 `packaging/rollout.toml` (`publish`, `urgent`, `steps`, `withdrawn`), read and validated by `cargo xtask
@@ -216,10 +217,11 @@ outward-facing (tags, releases, the signing environment) and are left for the ow
   files): precision, recall, keeper accuracy 1.0000, 0 violations, 19,741 of 19,741 pairs, 1,903 groups, 8,834
   grouped files, 4,166,020,278 reclaimable bytes, 6,338 suggestions, a rescan 10,173 unchanged: the numbers of
   `damaged-raw-reason`, unchanged.
-- [ ] 9.3 A fresh reviewer agent that did not write the code reviews the change against ADR-0125 and ADR-0131:
+- [x] 9.3 A fresh reviewer agent that did not write the code reviews the change against ADR-0125 and ADR-0131:
   no field can cause an install the old rules refuse; the control workflow cannot sign new packages; the request is
   unchanged; the seed appears nowhere outside `state.json`. Verify: the review is recorded here with its findings
   fixed or listed as follow-ups.
+  Done: PASS-WITH-FIXES (H1 resume after pause, M1 independent verification in the signing jobs, M2 documented, L1-L5, L7, L8); fixed in 7479df0, 07d5f10 and 841fd5f; CI run 46772237924 green on all five jobs. 5.5, 5.6 and the Owner tasks 6.3 and 8.x stay open: they need a real release.
 - [ ] 9.4 `/opsx:archive staged-rollout` once 9.1 to 9.3 pass and every scenario maps to a passing test. Verify:
   `openspec list` no longer shows the change, and `OPENSPEC_TELEMETRY=0 openspec validate --all --strict`.
 
