@@ -68,7 +68,8 @@ fn scenario_telemetry_envelope_holds_only_the_documented_fields() {
     let report = Report::new(&ubuntu_appimage(), sample_events());
     let text = serialize(&report);
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
     assert_eq!(
         keys,
         ["arch", "events", "kind", "os", "schema"],
