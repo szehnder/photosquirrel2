@@ -43,7 +43,13 @@ fn scenario_telemetry_at_most_five_crash_reports_a_day() {
     // Crash reports off: stored reports are deleted and nothing is captured or sent.
     store_sample_crash(tmp.path(), started + 3 * 86_400);
     svc.set_choices(HealthReports::Off, CrashReports::Off);
-    assert!(!tmp.path().join("telemetry/crashes").exists());
+    // Only the app's own report files go; the (now empty) folder may stay.
+    assert!(
+        std::fs::read_dir(tmp.path().join("telemetry/crashes")).map_or(true, |d| d
+            .flatten()
+            .all(|e| e.path().extension() != Some("json".as_ref()))),
+        "no report file is left"
+    );
     svc.tick(started + 5 * 86_400);
     assert_eq!(crashes(&recorder), 8);
 }

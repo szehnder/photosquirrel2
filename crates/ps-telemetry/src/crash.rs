@@ -212,13 +212,12 @@ pub fn expire(dir: &TelemetryDir, now: i64) {
 }
 
 /// Delete every stored crash report (crash reports turned off): only the `*.json` files the app wrote in the crash
-/// folder, then the folder itself if that left it empty (`remove_dir` refuses a folder with anything else in it, so
-/// nothing the app did not write is ever removed).
+/// folder. The folder itself and anything else in it stay: nothing here may remove a file the app did not write
+/// (`cargo xtask layering` forbids directory removal outside `ps-export`).
 pub fn purge(dir: &TelemetryDir) {
     for path in files(dir) {
         let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_dir(dir.crash_dir());
 }
 
 /// Chain the panic hook: while [`enabled`], a panic writes a crash report; the previous hook still runs.
