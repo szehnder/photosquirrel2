@@ -595,7 +595,13 @@ pub(crate) fn banner(shell: &Shell, cx: &mut Context<'_, Shell>) -> Option<AnyEl
                 "Details",
                 None,
                 Tone::Secondary,
-                kit::on(|_, w, cx| w.dispatch_action(Box::new(crate::actions::OpenSettings), cx)),
+                kit::on(|_, w, cx| {
+                    // The details are the status group at the bottom of General, below Privacy.
+                    cx.set_global(crate::settings_window::SettingsJump(
+                        crate::settings_window::Jump::UpdatesEnd,
+                    ));
+                    w.dispatch_action(Box::new(crate::actions::OpenSettings), cx)
+                }),
                 cx,
             ));
             let body = match f.reason {

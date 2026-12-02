@@ -125,12 +125,73 @@ fn today() -> i64 {
     Day::new("2027-03-02").unwrap().epoch_days()
 }
 
+/// The collector's version rule (collector/src/index.ts, `versionOk`; table in collector/releases.json): a final
+/// release of the table, or within the margin above the highest one; `-rc.N` with N 1 to 20. The client does not
+/// know the table, so the contract test applies the rule here to every version in a fixture.
+fn version_plausible(v: &str) -> bool {
+    let table: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("collector/releases.json")).unwrap(),
+    )
+    .unwrap();
+    let parse = |t: &str| -> Vec<u64> { t.split('.').map(|n| n.parse().unwrap()).collect() };
+    let released: Vec<&str> = table["released"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let margin = table["margin"]["patch"].as_u64().unwrap();
+    let (base, rc) = match v.split_once("-rc.") {
+        Some((b, n)) => (b, Some(n.parse::<u64>().unwrap())),
+        None => (v, None),
+    };
+    if rc.is_some_and(|n| !(1..=20).contains(&n)) {
+        return false;
+    }
+    if released.contains(&base) {
+        return true;
+    }
+    let b = parse(base);
+    let highest = released.iter().map(|r| parse(r)).max().unwrap();
+    if b[0] != highest[0] {
+        return false;
+    }
+    if b[1] == highest[1] {
+        return b[2] > highest[2] && b[2] <= highest[2] + margin;
+    }
+    b[1] == highest[1] + 1 && b[2] <= margin
+}
+
+/// Every `app`, `previous` and `target` string anywhere in the fixture.
+fn versions_in(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match (k.as_str(), v) {
+                    ("app" | "previous" | "target", serde_json::Value::String(s)) => {
+                        out.push(s.clone());
+                    }
+                    _ => versions_in(v, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|i| versions_in(i, out)),
+        _ => {}
+    }
+}
+
 fn accepts(name: &str, text: &str) -> bool {
-    if name.starts_with("report-") {
+    let schema_ok = if name.starts_with("report-") {
         parse_report(text).is_ok_and(|r| r.validate_window(today()).is_ok())
     } else {
         parse_crash(text).is_ok()
+    };
+    if !schema_ok {
+        return false;
     }
+    let mut versions = Vec::new();
+    versions_in(&serde_json::from_str(text).unwrap(), &mut versions);
+    versions.iter().all(|v| version_plausible(v))
 }
 
 #[test]
@@ -156,7 +217,16 @@ fn scenario_telemetry_unknown_field_rejected() {
 #[test]
 fn scenario_telemetry_only_counters_stored() {
     // The collector's tables hold counters and the closed values only: no address, header, time or body column.
-    let sql = std::fs::read_to_string(root().join("collector/migrations/0001_init.sql")).unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(root().join("collector/migrations"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    let sql: String = files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).unwrap())
+        .collect();
     let lower: String = sql
         .lines()
         .filter(|l| !l.trim_start().starts_with("--"))

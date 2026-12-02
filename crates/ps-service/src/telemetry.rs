@@ -75,7 +75,7 @@ impl Config {
             system: kind.map(ps_telemetry::system::probe),
             endpoint,
             forced_off: ps_telemetry::system::forced_off(),
-            dir: TelemetryDir::for_user(),
+            dir: TelemetryDir::for_user(release_build),
             update_dir,
             installation: Some(installation),
             transport: Arc::new(Http::new()),
@@ -142,6 +142,19 @@ pub struct Snapshot {
     pub address: Option<String>,
     /// The oldest stored crash report waiting for the user's answer (crash reports on "ask").
     pub pending_crash: Option<String>,
+}
+
+/// What a request's answer means for what was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Accepted (`2xx`).
+    Sent,
+    /// Refused for good (`4xx` other than `408` and `429`): dropped, not retried.
+    Dropped,
+    /// The collector told this version to stop (`410`).
+    Stop,
+    /// A failure that may pass: try again after the next interval.
+    Retry,
 }
 
 struct Shared {
@@ -230,10 +243,54 @@ impl TelemetryService {
         self.availability() == Availability::Ready && self.crash() != CrashReports::Off
     }
 
-    /// The user's choices changed (or were just read). Turning health reports off deletes the queue at once and
-    /// sends nothing; turning crash reports off deletes stored crash reports and stops the capture.
+    /// The address a choice made now is a choice about: this build's collector address, empty when it has none.
+    /// A saved choice carries it (`telemetry.consent_endpoint`) and counts only while it is still this one.
+    pub fn consent_address(&self) -> String {
+        self.shared
+            .cfg
+            .endpoint
+            .as_ref()
+            .map(|e| e.base().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// What the saved choices mean in this build: "on" and crash "ask"/"always" count only when they were given
+    /// for the address this build has (and it has one); otherwise they are undecided and off. "Off" always stands.
+    pub fn effective(
+        &self,
+        health: HealthReports,
+        crash_choice: CrashReports,
+        consent_endpoint: &str,
+    ) -> (HealthReports, CrashReports) {
+        let current = self.consent_address();
+        if !current.is_empty() && current == consent_endpoint {
+            return (health, crash_choice);
+        }
+        (
+            match health {
+                HealthReports::On => HealthReports::Undecided,
+                other => other,
+            },
+            CrashReports::Off,
+        )
+    }
+
+    /// The user's choices changed (or were just read), as made for this build's address. Tests and developer
+    /// tools use this; the app passes the saved address to [`TelemetryService::set_choices_for`].
     pub fn set_choices(&self, health: HealthReports, crash_choice: CrashReports) {
-        self.set_choices_atomic(health, crash_choice);
+        self.set_choices_for(health, crash_choice, &self.consent_address());
+    }
+
+    /// The saved choices and the address they were given for changed (or were just read). Turning health reports
+    /// off deletes the queue at once and sends nothing; turning crash reports off deletes stored crash reports
+    /// and stops the capture.
+    pub fn set_choices_for(
+        &self,
+        health: HealthReports,
+        crash_choice: CrashReports,
+        consent_endpoint: &str,
+    ) {
+        self.set_choices_atomic_for(health, crash_choice, consent_endpoint);
         let _guard = self.lock();
         if let Some(dir) = &self.shared.cfg.dir {
             if !self.recording()
@@ -249,8 +306,18 @@ impl TelemetryService {
     }
 
     /// The choices take effect now, without touching a file (the UI thread may call this); the files that must
-    /// go follow in [`TelemetryService::set_choices`].
+    /// go follow in [`TelemetryService::set_choices_for`].
     pub fn set_choices_atomic(&self, health: HealthReports, crash_choice: CrashReports) {
+        self.set_choices_atomic_for(health, crash_choice, &self.consent_address());
+    }
+
+    pub fn set_choices_atomic_for(
+        &self,
+        health: HealthReports,
+        crash_choice: CrashReports,
+        consent_endpoint: &str,
+    ) {
+        let (health, crash_choice) = self.effective(health, crash_choice, consent_endpoint);
         self.shared
             .health
             .store(health_code(health), Ordering::SeqCst);
@@ -517,7 +584,9 @@ impl TelemetryService {
     }
 
     /// Send what is due at `now`: one report, at most once a day, never in the first minute, nothing when the
-    /// queue is empty. A failure is silent and waits for the next day.
+    /// queue is empty. A failure is silent and waits for the next day; a permanent refusal (`4xx` other than
+    /// timeouts and rate limits) drops that batch instead. The files are locked while they are read and written,
+    /// never while a request is in flight.
     pub fn tick(&self, now: i64) {
         let c = &self.shared.cfg;
         if now < c.started_at + FIRST_SEND_AFTER_S {
@@ -533,68 +602,95 @@ impl TelemetryService {
         else {
             return;
         };
-        let _guard = self.lock();
-        let mut state = store::load_state(&dir);
-        let due = state.last_attempt.is_none_or(|at| {
-            now >= at + SEND_INTERVAL_S + i64::try_from(state.jitter_s).unwrap_or(0)
-        });
-        if !due || state.stopped_by.as_deref() == Some(c.app_version.as_str()) {
-            return;
-        }
-        if health_on {
-            let _ = store::prune(&dir, Self::today(now).epoch_days());
-        }
-        let queued = if health_on {
-            store::queue(&dir)
-        } else {
-            Vec::new()
+        // Phase 1, locked: decide, mark the attempt and take what to send.
+        let (queued, body, crashes) = {
+            let _guard = self.lock();
+            let mut state = store::load_state(&dir);
+            let due = state.last_attempt.is_none_or(|at| {
+                now >= at + SEND_INTERVAL_S + i64::try_from(state.jitter_s).unwrap_or(0)
+            });
+            if !due || state.stopped_by.as_deref() == Some(c.app_version.as_str()) {
+                return;
+            }
+            if health_on {
+                let _ = store::prune(&dir, Self::today(now).epoch_days());
+            }
+            let queued = if health_on {
+                store::queue(&dir)
+            } else {
+                Vec::new()
+            };
+            let crashes = if crash_always {
+                crash::expire(&dir, now);
+                crash::stored(&dir)
+            } else {
+                Vec::new()
+            };
+            if queued.is_empty() && crashes.is_empty() {
+                return;
+            }
+            // The attempt is recorded before the request: a crash or a kill must not cause a second one today.
+            state.last_attempt = Some(now);
+            state.jitter_s = jitter();
+            if let Err(e) = store::save_state(&dir, &state) {
+                log::warn!("telemetry state not saved: {e}");
+                return;
+            }
+            let (count, body) = if queued.is_empty() {
+                (0, String::new())
+            } else {
+                fit(&system, &queued)
+            };
+            (queued[..count].to_vec(), body, crashes)
         };
-        let crashes = if crash_always {
-            crash::expire(&dir, now);
-            crash::stored(&dir)
-        } else {
-            Vec::new()
-        };
-        if queued.is_empty() && crashes.is_empty() {
-            return;
-        }
-        // The attempt is recorded before the request: a crash or a kill must not cause a second one today.
-        state.last_attempt = Some(now);
-        state.jitter_s = jitter();
-        if let Err(e) = store::save_state(&dir, &state) {
-            log::warn!("telemetry state not saved: {e}");
-            return;
-        }
         if !queued.is_empty() {
-            let (count, body) = fit(&system, &queued);
-            match c.transport.post(&endpoint.report_url(), &body) {
-                Ok(status) if (200..300).contains(&status) => {
-                    if let Err(e) = store::remove_sent(&dir, count) {
+            // Phase 2, unlocked: the request.
+            let outcome = self.post(&endpoint.report_url(), &body);
+            // Phase 3, locked again: what the user did meanwhile wins.
+            let _guard = self.lock();
+            match outcome {
+                Outcome::Sent | Outcome::Dropped => {
+                    // Trim only what was sent: the queue may have been emptied (reports turned off) or grown.
+                    let now_queue = store::queue(&dir);
+                    if now_queue.starts_with(&queued)
+                        && let Err(e) = store::remove_sent(&dir, queued.len())
+                    {
                         log::warn!("telemetry queue not trimmed: {e}");
                     }
-                    let _ = store::record_sent(
-                        &dir,
-                        Sent {
-                            day: Self::today(now).as_str().to_owned(),
-                            address: endpoint.report_url(),
-                            body,
-                        },
-                    );
+                    if outcome == Outcome::Sent {
+                        let _ = store::record_sent(
+                            &dir,
+                            Sent {
+                                day: Self::today(now).as_str().to_owned(),
+                                address: endpoint.report_url(),
+                                body,
+                            },
+                        );
+                    }
                 }
-                Ok(410) => {
+                Outcome::Stop => {
+                    let mut state = store::load_state(&dir);
                     state.stopped_by = Some(c.app_version.clone());
                     let _ = store::save_state(&dir, &state);
                     return;
                 }
-                Ok(status) => log::debug!("telemetry report answered {status}"),
-                Err(e) => log::debug!("telemetry report not sent: {e}"),
+                Outcome::Retry => {}
             }
         }
         for stored in crashes {
-            if !self.crash_slot(&dir, &mut state, now) {
-                break;
+            {
+                let _guard = self.lock();
+                if !self.crash_active() || !stored.path.exists() {
+                    break;
+                }
+                let mut state = store::load_state(&dir);
+                if !self.crash_slot(&dir, &mut state, now) {
+                    break;
+                }
             }
-            if self.post_crash(&endpoint, &stored.text) {
+            let outcome = self.post(&endpoint.crash_url(), &stored.text);
+            if matches!(outcome, Outcome::Sent | Outcome::Dropped) {
+                let _guard = self.lock();
                 let _ = std::fs::remove_file(&stored.path);
             }
         }
@@ -615,11 +711,26 @@ impl TelemetryService {
         true
     }
 
-    fn post_crash(&self, endpoint: &Endpoint, text: &str) -> bool {
-        matches!(
-            self.shared.cfg.transport.post(&endpoint.crash_url(), text),
-            Ok(s) if (200..300).contains(&s)
-        )
+    /// One request, no lock held, and what its answer means.
+    fn post(&self, url: &str, body: &str) -> Outcome {
+        match self.shared.cfg.transport.post(url, body) {
+            Ok(status) if (200..300).contains(&status) => Outcome::Sent,
+            Ok(410) => Outcome::Stop,
+            // A refusal that will not change on a retry (the collector said this exact body is not acceptable):
+            // the batch is dropped, not offered again every day for a month.
+            Ok(status) if (400..500).contains(&status) && status != 408 && status != 429 => {
+                log::debug!("telemetry report refused with {status}; dropped");
+                Outcome::Dropped
+            }
+            Ok(status) => {
+                log::debug!("telemetry report answered {status}");
+                Outcome::Retry
+            }
+            Err(e) => {
+                log::debug!("telemetry report not sent: {e}");
+                Outcome::Retry
+            }
+        }
     }
 
     /// The oldest stored crash report, when crash reports are on "ask" and one waits for the user's answer.
@@ -634,7 +745,8 @@ impl TelemetryService {
     }
 
     /// "Send" on the crash card: exactly the shown text, one request now, whatever the daily slot says.
-    /// Returns whether it was sent (the report is then deleted); a failure keeps it for the next start.
+    /// Returns whether it was sent (the report is then deleted); a failure keeps it for the next start. A permanent
+    /// refusal deletes it too (it would never be accepted). No lock is held during the request.
     pub fn send_crash(&self, stored: &crash::Stored, now: i64) -> bool {
         if !self.crash_active() {
             return false;
@@ -645,16 +757,19 @@ impl TelemetryService {
         ) else {
             return false;
         };
-        let _guard = self.lock();
-        let mut state = store::load_state(&dir);
-        if !self.crash_slot(&dir, &mut state, now) {
-            return false;
+        {
+            let _guard = self.lock();
+            let mut state = store::load_state(&dir);
+            if !self.crash_slot(&dir, &mut state, now) {
+                return false;
+            }
         }
-        let sent = self.post_crash(&endpoint, &stored.text);
-        if sent {
+        let outcome = self.post(&endpoint.crash_url(), &stored.text);
+        if matches!(outcome, Outcome::Sent | Outcome::Dropped) {
+            let _guard = self.lock();
             let _ = std::fs::remove_file(&stored.path);
         }
-        sent
+        outcome == Outcome::Sent
     }
 
     /// "Don't send": the report is deleted.

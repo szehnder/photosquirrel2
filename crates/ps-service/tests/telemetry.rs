@@ -700,6 +700,18 @@ fn real(url: &str) -> Fx {
     )
 }
 
+/// The headers of a report request, sorted (their order is the transport's business); `<length>` is the content
+/// length. Observed against the loopback server on 2026-12-02; the first real send must show the same set
+/// (docs/releasing.md, "Before setting a real endpoint").
+const EXACT_HEADERS: &[&str] = &[
+    "accept-encoding: gzip",
+    "accept: */*",
+    "content-length: <length>",
+    "content-type: application/json",
+    "host: <loopback>",
+    "user-agent: photosquirrel",
+];
+
 #[test]
 fn scenario_telemetry_request_carries_no_identifiers() {
     let (url, seen) = server(204, None);
@@ -714,9 +726,28 @@ fn scenario_telemetry_request_carries_no_identifiers() {
     assert!(head.starts_with("post /v1/report http/1.1"), "{head}");
     assert!(!head.contains('?'), "no query string");
     assert!(head.contains("user-agent: photosquirrel\r\n"));
-    assert!(
-        !head.contains("cookie") && !head.contains("authorization") && !head.contains("referer")
-    );
+    // The exact header set the real transport sends, as the loopback server saw it (names and values, in order):
+    // no cookie, referrer, authorization or anything else the transport does not name. The body's length is the
+    // shown report's length; the host is the loopback server's own address.
+    let mut headers: Vec<String> = head
+        .lines()
+        .skip(1)
+        .map(|h| {
+            if h.starts_with("host: ") {
+                "host: <loopback>".to_owned()
+            } else {
+                h.to_owned()
+            }
+        })
+        .collect();
+    headers.sort();
+    let content_length = format!("content-length: {}", shown.len());
+    let expected: Vec<String> = EXACT_HEADERS
+        .iter()
+        .map(|h| h.replace("content-length: <length>", &content_length))
+        .collect();
+    assert_eq!(headers, expected, "the exact request headers");
+    assert_eq!(headers.len(), 6, "no header besides the six");
     assert_eq!(String::from_utf8(seen[0].1.clone()).unwrap(), shown);
 }
 
@@ -735,10 +766,20 @@ fn scenario_telemetry_redirect_refused() {
     );
 }
 
+/// The manifest request the 0.6.0 updater sent, as the loopback test server saw it (the request line and every
+/// header but `host`, in the order sent). The request-building code of `ps-update` has not changed since 0.6.0
+/// (its diff with the 0.6.0 tag touches only the redirect loop and the response date): a user agent that is the
+/// product name, one `Accept` and the transport's `Accept-Encoding`, nothing else; headers are compared sorted. Reports must not change a byte of it.
+const GOLDEN_UPDATE_REQUEST_LINE: &str = "GET /update-manifest.json HTTP/1.1";
+const GOLDEN_UPDATE_REQUEST_HEADERS: &[(&str, &str)] = &[
+    ("accept", "application/octet-stream, application/json"),
+    ("accept-encoding", "gzip"),
+    ("user-agent", "PhotoSquirrel"),
+];
+
 #[test]
 fn scenario_telemetry_update_request_unchanged_by_reports() {
     use ps_update::testing::{Route, TestServer, envelope, sample_manifest, updater};
-    let mut requests = Vec::new();
     for reports in [true, false] {
         let server = TestServer::start();
         let m = sample_manifest(
@@ -762,25 +803,34 @@ fn scenario_telemetry_update_request_unchanged_by_reports() {
                 manual: false,
             },
         );
-        requests.push(
-            server
-                .requests()
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.path,
-                        r.query,
-                        r.headers
-                            .into_iter()
-                            .filter(|(k, _)| k != "host")
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>(),
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "one manifest request, reports on: {reports}"
+        );
+        let r = &requests[0];
+        assert_eq!(
+            format!("GET {} HTTP/1.1", r.path),
+            GOLDEN_UPDATE_REQUEST_LINE
+        );
+        assert!(
+            r.query.as_deref().is_none_or(str::is_empty),
+            "{:?}",
+            r.query
+        );
+        let mut headers: Vec<(&str, &str)> = r
+            .headers
+            .iter()
+            .filter(|(k, _)| k != "host")
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        headers.sort_unstable();
+        assert_eq!(
+            headers, GOLDEN_UPDATE_REQUEST_HEADERS,
+            "reports on: {reports}"
         );
     }
-    assert!(!requests[0].is_empty());
-    assert_eq!(requests[0], requests[1]);
 }
 
 #[test]
@@ -793,4 +843,174 @@ fn scenario_telemetry_health_reports_on_does_not_enable_crash_reports() {
     std::fs::create_dir_all(f.tdir.crash_dir()).unwrap();
     f.svc.tick(T0 + 3600);
     assert!(posts(&f).is_empty());
+}
+
+// ---- consent belongs to an address; sending never holds the lock -----------------------------------------------
+
+#[test]
+fn scenario_telemetry_consent_counts_only_for_the_address_it_was_given_for() {
+    // A build without an address: whatever the saved choices say, nothing is recorded, queued or sent.
+    let f = build("0.5.1", "anna", |c| c.endpoint = None, None);
+    f.svc
+        .set_choices_for(HealthReports::On, CrashReports::Always, "");
+    assert_eq!(f.svc.availability(), Availability::NoAddress);
+    assert_eq!(f.svc.health(), HealthReports::Undecided);
+    assert_eq!(f.svc.crash(), CrashReports::Off);
+    f.svc.first_frame(UpdateMode::Automatic, T0);
+    check_ok(&f, T0);
+    f.svc.tick(T0 + 3600);
+    assert!(posts(&f).is_empty() && !f.tdir.exists());
+
+    // A build with an address: an "on" given for no address, or another one, is not an answer.
+    let f = fx();
+    for other in ["", "https://other.example.test"] {
+        f.svc
+            .set_choices_for(HealthReports::On, CrashReports::Ask, other);
+        assert_eq!(f.svc.health(), HealthReports::Undecided, "{other:?}");
+        assert_eq!(f.svc.crash(), CrashReports::Off, "{other:?}");
+        assert!(!f.svc.recording());
+    }
+    check_ok(&f, T0);
+    f.svc.tick(T0 + 3600);
+    assert!(posts(&f).is_empty() && !f.tdir.exists());
+    // "Off" stands whatever the address; an answer for this address counts.
+    f.svc.set_choices_for(
+        HealthReports::Off,
+        CrashReports::Off,
+        "https://other.example.test",
+    );
+    assert_eq!(f.svc.health(), HealthReports::Off);
+    f.svc.set_choices_for(
+        HealthReports::On,
+        CrashReports::Ask,
+        "https://telemetry.example.test",
+    );
+    assert_eq!(f.svc.health(), HealthReports::On);
+    assert_eq!(f.svc.crash(), CrashReports::Ask);
+}
+
+#[test]
+fn scenario_telemetry_a_stale_on_deletes_what_it_queued() {
+    let f = fx();
+    on(&f);
+    f.svc.first_frame(UpdateMode::Automatic, T0);
+    check_ok(&f, T0);
+    assert!(!store::queue(&f.tdir).is_empty());
+    // The same file read by a build with another address: the queue goes, nothing is sent.
+    f.svc.set_choices_for(
+        HealthReports::On,
+        CrashReports::Off,
+        "https://old.example.test",
+    );
+    assert!(store::queue(&f.tdir).is_empty());
+    f.svc.tick(T0 + 3600);
+    assert!(posts(&f).is_empty());
+}
+
+#[test]
+fn scenario_telemetry_a_permanent_refusal_drops_the_batch_without_retrying() {
+    let f = fx();
+    on(&f);
+    f.rec.status.store(400, Ordering::SeqCst);
+    f.svc.first_frame(UpdateMode::Automatic, T0);
+    check_ok(&f, T0);
+    f.svc.tick(T0 + 120);
+    assert_eq!(posts(&f).len(), 1);
+    assert!(
+        store::queue(&f.tdir).is_empty(),
+        "the refused batch is dropped"
+    );
+    assert!(
+        f.svc
+            .snapshot(UpdateMode::Automatic, T0 + 120)
+            .sent
+            .is_empty(),
+        "and not recorded as sent"
+    );
+    // Later days send the new events and never the refused ones again.
+    f.rec.status.store(204, Ordering::SeqCst);
+    let later = T0 + 3 * DAY;
+    f.svc.first_frame(UpdateMode::Automatic, later);
+    f.svc.tick(later + 120);
+    assert_eq!(posts(&f).len(), 2);
+    assert!(!posts(&f)[1].1.contains(&format!(
+        "\"day\":\"{}\"",
+        schema::Day::from_epoch(T0).as_str()
+    )));
+    // A timeout or a rate limit is not permanent: those stay queued.
+    for status in [408, 429, 500, 503] {
+        let g = fx();
+        on(&g);
+        g.rec.status.store(status, Ordering::SeqCst);
+        g.svc.first_frame(UpdateMode::Automatic, T0);
+        g.svc.tick(T0 + 120);
+        assert_eq!(posts(&g).len(), 1);
+        assert!(!store::queue(&g.tdir).is_empty(), "{status} is retried");
+    }
+}
+
+/// A transport that uses the service while its request is in flight, as the UI does.
+struct Reenter {
+    svc: std::sync::OnceLock<TelemetryService>,
+    sent: AtomicU16,
+}
+
+impl Transport for Reenter {
+    fn post(&self, _url: &str, _body: &str) -> Result<u16, SendError> {
+        let svc = self.svc.get().unwrap();
+        // Both take the files lock: they would wait forever if `tick` held it across the request.
+        let _ = svc.snapshot(UpdateMode::Automatic, T0);
+        svc.set_choices(HealthReports::Off, CrashReports::Off);
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        Ok(204)
+    }
+}
+
+#[test]
+fn scenario_telemetry_the_lock_is_not_held_during_the_request() {
+    let transport = Arc::new(Reenter {
+        svc: std::sync::OnceLock::new(),
+        sent: AtomicU16::new(0),
+    });
+    let t = transport.clone();
+    let f = build("0.5.1", "anna", move |c| c.transport = t, None);
+    transport.svc.set(f.svc.clone()).ok();
+    on(&f);
+    f.svc.first_frame(UpdateMode::Automatic, T0);
+    check_ok(&f, T0);
+    let svc = f.svc.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        svc.tick(T0 + 120);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("tick finished: it did not hold the lock during the request");
+    assert_eq!(transport.sent.load(Ordering::SeqCst), 1);
+    // The user turned reports off during the request: the queue stays deleted and nothing is revived.
+    assert!(store::queue(&f.tdir).is_empty());
+    assert_eq!(f.svc.health(), HealthReports::Off);
+}
+
+#[test]
+fn scenario_telemetry_crash_purge_deletes_only_the_files_the_app_wrote() {
+    let f = fx();
+    let crashes = f.tdir.crash_dir();
+    std::fs::create_dir_all(&crashes).unwrap();
+    std::fs::write(crashes.join("1800000000-1.json"), "{}").unwrap();
+    std::fs::write(crashes.join("notes.txt"), "mine").unwrap();
+    std::fs::create_dir_all(crashes.join("sub")).unwrap();
+    std::fs::write(crashes.join("sub").join("keep.json"), "mine").unwrap();
+    ps_telemetry::crash::purge(&f.tdir);
+    assert!(!crashes.join("1800000000-1.json").exists());
+    assert!(
+        crashes.join("notes.txt").exists(),
+        "an unrelated file survives"
+    );
+    assert!(crashes.join("sub").join("keep.json").exists());
+    // Turning crash reports off goes through the same path.
+    std::fs::write(crashes.join("1800000000-2.json"), "{}").unwrap();
+    f.svc.set_choices(HealthReports::Off, CrashReports::Off);
+    assert!(!crashes.join("1800000000-2.json").exists());
+    assert!(crashes.join("notes.txt").exists());
 }

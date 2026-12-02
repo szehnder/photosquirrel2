@@ -239,6 +239,35 @@ pub fn valid_location(s: &str) -> bool {
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.+/-".contains(&b))
+        && location_shape(path)
+}
+
+/// The shapes `crash::rewrite_location` produces and the collector accepts: a workspace path (`crates/`, `xtask/`),
+/// a registry crate (`name-1.2.3/...`) or the standard library (`rustc/library/...`).
+fn location_shape(path: &str) -> bool {
+    if path.starts_with("crates/")
+        || path.starts_with("xtask/")
+        || path.starts_with("rustc/library/")
+    {
+        return true;
+    }
+    let Some((krate, rest)) = path.split_once('/') else {
+        return false;
+    };
+    // `name-MAJOR.MINOR.PATCH` with an optional pre-release or build suffix: the version follows the last '-'
+    // that is followed by three dot-separated numbers.
+    !rest.is_empty()
+        && krate.len() <= 120
+        && krate.match_indices('-').any(|(i, _)| {
+            let version = &krate[i + 1..];
+            let numbers = version
+                .split(['-', '+'])
+                .next()
+                .unwrap_or_default()
+                .split('.')
+                .collect::<Vec<_>>();
+            i > 0 && numbers.len() == 3 && numbers.iter().all(|n| digits(n, 1, 4))
+        })
 }
 
 checked!(

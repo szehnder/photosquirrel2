@@ -1,7 +1,11 @@
 //! The one request a report is (spec `telemetry` "Restricted report request"; design D5).
 //!
-//! One HTTPS `POST` to the built-in address: user agent `PhotoSquirrel`, no cookies, no query string, no other
-//! header, no redirects, 15 s to connect and 30 s in all, and a response read to at most 1 KiB and ignored.
+//! One HTTPS `POST` to the built-in address: user agent `PhotoSquirrel`, a JSON content type, no cookies, no query
+//! string, no redirects, 15 s to connect and 30 s in all, and a response read to at most 1 KiB and ignored. The
+//! transport (`ureq`) adds the headers HTTP itself needs (host, content length) and its own defaults for the rest;
+//! the exact set it sends is asserted by the service test `scenario_telemetry_request_carries_no_identifiers`
+//! against a loopback server, and listed in `docs/telemetry.md`. The sender's IP address is visible to the network
+//! and to the collector's host while the request travels; it is not stored.
 
 use std::io::Read;
 use std::time::Duration;

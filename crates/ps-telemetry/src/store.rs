@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::Event;
 
-/// Moves the telemetry folder (tests).
+/// Moves the telemetry folder (developer builds and tests only; a release build ignores it).
 pub const DIR_ENV: &str = "PHOTOSQUIRREL_TELEMETRY_DIR";
 /// At most this many queued events; older ones are dropped unsent.
 pub const MAX_QUEUED: usize = 200;
@@ -27,9 +27,15 @@ pub struct TelemetryDir {
 }
 
 impl TelemetryDir {
-    /// The telemetry folder of this user, or `PHOTOSQUIRREL_TELEMETRY_DIR`; `None` without a home directory.
-    pub fn for_user() -> Option<Self> {
-        if let Some(dir) = std::env::var_os(DIR_ENV).filter(|d| !d.is_empty()) {
+    /// The telemetry folder of this user; `None` without a home directory. `PHOTOSQUIRREL_TELEMETRY_DIR` moves it
+    /// in developer builds only, so a release build never works in a folder an environment variable names.
+    pub fn for_user(release_build: bool) -> Option<Self> {
+        Self::resolve(release_build, std::env::var_os(DIR_ENV))
+    }
+
+    /// [`TelemetryDir::for_user`] with the variable's value given: a release build ignores it.
+    pub fn resolve(release_build: bool, override_dir: Option<std::ffi::OsString>) -> Option<Self> {
+        if !release_build && let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
             return Some(Self::at(dir));
         }
         directories::ProjectDirs::from("io.github", "szehnder", "photosquirrel")
@@ -213,6 +219,20 @@ pub fn record_sent(dir: &TelemetryDir, entry: Sent) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::schema::{Day, UpdateModeId, Version};
+
+    #[test]
+    fn the_folder_variable_moves_developer_builds_only() {
+        let moved = Some(std::ffi::OsString::from("/somewhere/else"));
+        assert_eq!(
+            TelemetryDir::resolve(false, moved.clone()).map(|d| d.root().to_path_buf()),
+            Some(PathBuf::from("/somewhere/else"))
+        );
+        // A release build never works in a folder an environment variable names.
+        assert_ne!(
+            TelemetryDir::resolve(true, moved).map(|d| d.root().to_path_buf()),
+            Some(PathBuf::from("/somewhere/else"))
+        );
+    }
 
     fn event(day: &str) -> Event {
         Event::ActiveDay {

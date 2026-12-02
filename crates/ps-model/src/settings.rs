@@ -667,6 +667,10 @@ impl CrashReports {
 pub struct Telemetry {
     pub health_reports: HealthReports,
     pub crash_reports: CrashReports,
+    /// The collector address the user's "on" (or crash "ask"/"always") was given for, empty when none. A choice
+    /// counts only while the build's address is this one: a later version that sets or changes the address asks
+    /// again, and a file with "on" and no address recorded was never an answer about a real address.
+    pub consent_endpoint: String,
     /// The unknown value the file named for `health_reports`, if any (never written back).
     #[serde(skip)]
     pub invalid_health: Option<String>,
@@ -685,6 +689,33 @@ impl Telemetry {
         self.crash_reports = choice;
         self.invalid_crash = None;
     }
+
+    /// Choose for the address `endpoint` (this build's collector address, empty when it has none). Choices given
+    /// for another address are withdrawn first ("on" becomes undecided, crash "ask"/"always" off): one saved
+    /// address covers both, so answering one question must not revive the other's old answer.
+    pub fn set_health_for(&mut self, choice: HealthReports, endpoint: &str) {
+        self.rebase(endpoint);
+        self.set_health(choice);
+    }
+
+    /// As [`Telemetry::set_health_for`], for crash reports.
+    pub fn set_crash_for(&mut self, choice: CrashReports, endpoint: &str) {
+        self.rebase(endpoint);
+        self.set_crash(choice);
+    }
+
+    fn rebase(&mut self, endpoint: &str) {
+        if self.consent_endpoint == endpoint {
+            return;
+        }
+        if self.health_reports == HealthReports::On {
+            self.set_health(HealthReports::Undecided);
+        }
+        if self.crash_reports != CrashReports::Off {
+            self.set_crash(CrashReports::Off);
+        }
+        self.consent_endpoint = endpoint.to_owned();
+    }
 }
 
 impl<'de> Deserialize<'de> for Telemetry {
@@ -694,6 +725,7 @@ impl<'de> Deserialize<'de> for Telemetry {
         struct Raw {
             health_reports: Option<String>,
             crash_reports: Option<String>,
+            consent_endpoint: Option<String>,
         }
         let raw = Raw::deserialize(d)?;
         let (health_reports, invalid_health) = match raw.health_reports.as_deref() {
@@ -714,6 +746,7 @@ impl<'de> Deserialize<'de> for Telemetry {
         Ok(Self {
             health_reports,
             crash_reports,
+            consent_endpoint: raw.consent_endpoint.unwrap_or_default(),
             invalid_health,
             invalid_crash,
         })

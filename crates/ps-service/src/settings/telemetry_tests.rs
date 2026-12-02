@@ -72,3 +72,34 @@ fn scenario_settings_choice_persists_across_restart() {
         HealthReports::On
     );
 }
+
+#[test]
+fn scenario_settings_consent_is_kept_for_the_address_it_was_given_for() {
+    let dir = temp();
+    let store = SettingsStore::in_dir(dir.path());
+    // A file from a build without an address: "on" and no address recorded.
+    std::fs::write(
+        store.path(),
+        "settings_version = 5\n[telemetry]\nhealth_reports = \"on\"\ncrash_reports = \"always\"\n",
+    )
+    .unwrap();
+    let mut s = store.load().settings;
+    assert_eq!(s.telemetry.health_reports, HealthReports::On);
+    assert_eq!(s.telemetry.consent_endpoint, "");
+    // Answering for an address withdraws the old answers first, then records the new one.
+    s.telemetry
+        .set_health_for(HealthReports::On, "https://t.example.test");
+    assert_eq!(s.telemetry.health_reports, HealthReports::On);
+    assert_eq!(s.telemetry.crash_reports, CrashReports::Off);
+    store.save(&s).unwrap();
+    let again = store.load().settings;
+    assert_eq!(again.telemetry.consent_endpoint, "https://t.example.test");
+    assert_eq!(again.telemetry.health_reports, HealthReports::On);
+    // The same address keeps the other answer; another address withdraws it.
+    let mut t = again.telemetry;
+    t.set_crash_for(CrashReports::Ask, "https://t.example.test");
+    assert_eq!(t.health_reports, HealthReports::On);
+    t.set_crash_for(CrashReports::Ask, "https://u.example.test");
+    assert_eq!(t.health_reports, HealthReports::Undecided);
+    assert_eq!(t.crash_reports, CrashReports::Ask);
+}

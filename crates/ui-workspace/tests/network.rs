@@ -189,7 +189,7 @@ fn scenario_app_shell_only_the_telemetry_host_after_the_opt_in(cx: &mut TestAppC
     std::fs::create_dir_all(dirs.config()).unwrap();
     std::fs::write(
         dirs.store().path(),
-        "settings_version = 5\n[updates]\nmode = \"off\"\n[telemetry]\nhealth_reports = \"on\"\n",
+        "settings_version = 5\n[updates]\nmode = \"off\"\n[telemetry]\nhealth_reports = \"on\"\nconsent_endpoint = \"https://telemetry.example.test\"\n",
     )
     .unwrap();
     init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));

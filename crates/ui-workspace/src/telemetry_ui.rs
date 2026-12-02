@@ -26,7 +26,11 @@ use crate::views::kit::{self, Tone};
 pub const QUESTION_TITLE: &str = "Help make updates reliable";
 pub const QUESTION_BODY: &str = "PhotoSquirrel can send a small anonymous report, at most once a day: its version, \
      your operating system and whether updates worked. Nothing about you, your files or your photos, and no ID \
-     that could link one report to the next.";
+     that could link one report to the next. Your IP address is not stored; like any internet request it is visible \
+     to the network and to the collector's host while it travels.";
+/// The plain statement about the sender's address, shared by the card, the dialog and `docs/telemetry.md`.
+pub const IP_NOTE: &str = "Your IP address is not stored. Like any internet request, it is visible to the network \
+     and to the collector's host while it travels.";
 pub const SEE_SENT: &str = "See exactly what is sent";
 pub const CRASH_TITLE: &str = "PhotoSquirrel stopped unexpectedly last time";
 pub const CRASH_BODY: &str = "This is the whole crash report. It holds the version, your operating system and the \
@@ -58,16 +62,17 @@ pub struct TelemetryModel {
 /// Install the telemetry model: follows the saved choices, ticks every [`TICK`] of app time.
 pub fn install(service: TelemetryService, cx: &mut App) {
     let settings = AppSettings::get(cx);
-    let (health, crash) = (
+    let (health, crash, consent) = (
         settings.telemetry.health_reports,
         settings.telemetry.crash_reports,
+        settings.telemetry.consent_endpoint.clone(),
     );
     let update_question_open = settings.updates.mode == ps_model::settings::UpdateMode::Undecided;
     // The choices are applied here, on the executor, so a turn-off that deletes files never waits on the UI.
     let applied = service.clone();
-    service.set_choices_atomic(health, crash);
+    service.set_choices_atomic_for(health, crash, &consent);
     cx.background_executor()
-        .spawn(async move { applied.set_choices(health, crash) })
+        .spawn(async move { applied.set_choices_for(health, crash, &consent) })
         .detach();
     let started = (now_secs(), cx.background_executor().now());
     let model = cx.new(|_| TelemetryModel {
@@ -82,7 +87,8 @@ pub fn install(service: TelemetryService, cx: &mut App) {
     cx.observe_global::<AppSettings>(move |cx| {
         let s = AppSettings::get(cx);
         let (health, crash) = (s.telemetry.health_reports, s.telemetry.crash_reports);
-        followed.update(cx, |m, cx| m.follow(health, crash, cx));
+        let consent = s.telemetry.consent_endpoint.clone();
+        followed.update(cx, |m, cx| m.follow(health, crash, consent, cx));
     })
     .detach();
     let weak = model.downgrade();
@@ -167,7 +173,14 @@ impl TelemetryModel {
     }
 
     /// The saved choices changed: apply them (deleting what must go, off the UI thread).
-    fn follow(&mut self, health: HealthReports, crash: CrashReports, cx: &mut Context<'_, Self>) {
+    fn follow(
+        &mut self,
+        health: HealthReports,
+        crash: CrashReports,
+        consent: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (health, crash) = self.service.effective(health, crash, &consent);
         if self.service.health() == health && self.service.crash() == crash {
             return;
         }
@@ -199,7 +212,8 @@ impl TelemetryModel {
         } else {
             HealthReports::Off
         };
-        let _ = AppSettings::update(cx, |s| s.telemetry.set_health(choice));
+        let address = self.service.consent_address();
+        let _ = AppSettings::update(cx, |s| s.telemetry.set_health_for(choice, &address));
         self.card_closed = true;
         cx.notify();
     }
@@ -210,7 +224,8 @@ impl TelemetryModel {
         let s = AppSettings::get(cx);
         let update_open = UpdateHub::model(cx).is_some_and(|m| m.read(cx).asks_in_banner())
             || s.updates.mode == ps_model::settings::UpdateMode::Undecided;
-        s.telemetry.health_reports == HealthReports::Undecided
+        // The effective choice: an "on" given for another address (or none) counts as not answered.
+        self.service.health() == HealthReports::Undecided
             && self.service.availability() == Availability::Ready
             && !self.update_question_open_at_start
             && !update_open
@@ -229,7 +244,10 @@ impl TelemetryModel {
     pub fn answer_crash(&mut self, answer: CrashAnswer, cx: &mut Context<'_, Self>) {
         self.crash_card_closed = true;
         if answer == CrashAnswer::Always {
-            let _ = AppSettings::update(cx, |s| s.telemetry.set_crash(CrashReports::Always));
+            let address = self.service.consent_address();
+            let _ = AppSettings::update(cx, |s| {
+                s.telemetry.set_crash_for(CrashReports::Always, &address);
+            });
         }
         let service = self.service.clone();
         let now = self.now(cx);
@@ -420,7 +438,7 @@ pub(crate) fn privacy_status(cx: &App) -> Option<AnyElement> {
     let m = model.read(cx);
     let colors = *ui_theme::colors(cx);
     let now = m.now(cx);
-    let health = AppSettings::get(cx).telemetry.health_reports;
+    let health = m.service.health();
     let (unavailable, last, stopped) = match &m.snapshot {
         Some(s) => (
             m.service.unavailable_text(),
@@ -561,7 +579,7 @@ impl Render for SentDialog {
         let colors = *ui_theme::colors(cx);
         let model = self.model.read(cx);
         let snapshot = model.snapshot().cloned();
-        let health = AppSettings::get(cx).telemetry.health_reports;
+        let health = model.service().health();
         let mut body = v_flex()
             .id("telemetry-sent-body")
             .w_full()
@@ -626,7 +644,8 @@ impl Render for SentDialog {
             None => String::new(),
             Some(s) => match s.address.clone() {
                 Some(a) => format!(
-                    "Reports go to {a}. The collector keeps daily counts only: no IP address, no raw report."
+                    "Reports go to {a}. Health reports are kept as daily counts; a crash report as a count per \
+                     crash with one copy of its stack (no day, no raw report). {IP_NOTE}"
                 ),
                 None => {
                     "This version has no collector address yet, so nothing can be sent.".to_owned()

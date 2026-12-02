@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -142,6 +143,28 @@ fn keywords(key: &str) -> &'static str {
 
 /// The setting whose choice of Beta asks first (spec "Update channel choice").
 const CHANNEL_KEY: &str = "updates.channel";
+const HEALTH_KEY: &str = "telemetry.health_reports";
+const CRASH_KEY: &str = "telemetry.crash_reports";
+
+/// What the Privacy controls show: the value in force, whether this build can send at all (a disabled control
+/// answers nothing), and the address an answer given now is recorded for. `None` without a telemetry service.
+fn privacy_state<T>(
+    cx: &App,
+    read: impl Fn(&ps_service::telemetry::TelemetryService) -> T,
+) -> (Option<T>, bool, String) {
+    use ps_service::telemetry::Availability;
+    match crate::telemetry_ui::TelemetryHub::model(cx) {
+        Some(m) => {
+            let service = m.read(cx).service();
+            (
+                Some(read(service)),
+                service.availability() == Availability::NoAddress,
+                service.consent_address(),
+            )
+        }
+        None => (None, false, String::new()),
+    }
+}
 
 fn index_of<T: PartialEq + Copy>(all: &[T], v: T) -> usize {
     all.iter().position(|x| *x == v).unwrap_or(0)
@@ -546,8 +569,26 @@ pub struct SettingsWindow {
     focus: FocusHandle,
     /// Provider, address, key, model, consent and connection test (`crate::settings_ai`).
     ai_panel: Entity<crate::settings_ai::AiSettingsPanel>,
+    /// The body's scroll position, so a deep link or a question that opens below the fold can bring itself into view.
+    scroll: ScrollHandle,
+    /// Where the body scrolls to at the next frame (`General` only), then forgets.
+    pending_jump: std::cell::Cell<Option<Jump>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A place in Settings > General that something outside the window leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jump {
+    /// The Updates settings (mode, channel).
+    UpdatesStart,
+    /// The Updates status group: version, last check, history.
+    UpdatesEnd,
+}
+
+/// Set before opening Settings to land on a place in General (consumed when the window is created).
+pub struct SettingsJump(pub Jump);
+
+impl Global for SettingsJump {}
 
 impl EventEmitter<SettingsWindowEvent> for SettingsWindow {}
 
@@ -607,6 +648,11 @@ impl SettingsWindow {
             confirming_beta: std::env::var_os("PHOTOSQUIRREL_SETTINGS_CONFIRM_BETA").is_some(),
             focus: cx.focus_handle(),
             ai_panel: cx.new(|cx| crate::settings_ai::AiSettingsPanel::new(window, cx)),
+            scroll: ScrollHandle::new(),
+            pending_jump: std::cell::Cell::new(
+                cx.has_global::<SettingsJump>()
+                    .then(|| cx.remove_global::<SettingsJump>().0),
+            ),
             _subscriptions: subscriptions,
         }
     }
@@ -621,6 +667,8 @@ impl SettingsWindow {
         let channel = UpdateChannel::CHOICES[ix];
         if channel == UpdateChannel::Beta && AppSettings::get(cx).updates.channel != channel {
             self.confirming_beta = true;
+            // The question opens under the channel row, which may be at the bottom edge: bring it into view.
+            self.pending_jump.set(Some(Jump::UpdatesStart));
         } else {
             self.confirming_beta = false;
             let _ = AppSettings::update(cx, |s| s.updates.set_channel(channel));
@@ -720,6 +768,29 @@ impl SettingsWindow {
         let settings = AppSettings::get(cx);
         let colors = *ui_theme::colors(cx);
         match &def.control {
+            // The health-report switch shows what is in force (an "on" given for another address, or none, is off),
+            // is disabled while this build has no address, and records the address its answer is given for.
+            Control::Toggle { .. } if def.key == HEALTH_KEY => {
+                let (checked, disabled, address) =
+                    privacy_state(cx, |s| s.health() == HealthReports::On);
+                Switch::new(SharedString::from(format!("setting-switch-{}", def.key)))
+                    .checked(
+                        checked.unwrap_or(settings.telemetry.health_reports == HealthReports::On),
+                    )
+                    .disabled(disabled)
+                    .accessibility_label(def.name)
+                    .on_click(move |checked, _, cx| {
+                        let choice = if *checked {
+                            HealthReports::On
+                        } else {
+                            HealthReports::Off
+                        };
+                        let _ = AppSettings::update(cx, |s| {
+                            s.telemetry.set_health_for(choice, &address)
+                        });
+                    })
+                    .into_any_element()
+            }
             Control::Toggle { get, set } => {
                 let set = *set;
                 Switch::new(SharedString::from(format!("setting-switch-{}", def.key)))
@@ -750,6 +821,33 @@ impl SettingsWindow {
                     cx,
                 )
                 .into_any_element()
+            }
+            Control::Choice { options, .. } if def.key == CRASH_KEY => {
+                let (effective, disabled, address) =
+                    privacy_state(cx, |s| index_of(&CrashReports::CHOICES, s.crash()));
+                let selected = effective.unwrap_or(index_of(
+                    &CrashReports::CHOICES,
+                    settings.telemetry.crash_reports,
+                ));
+                let control = segmented(
+                    format!("setting-choice-{}", def.key),
+                    options,
+                    selected,
+                    move |ix, _, cx| {
+                        if !disabled {
+                            let _ = AppSettings::update(cx, |s| {
+                                s.telemetry
+                                    .set_crash_for(CrashReports::CHOICES[ix], &address);
+                            });
+                        }
+                    },
+                    cx,
+                );
+                // While this build has no address the choices are shown, dimmed, and answer nothing.
+                div()
+                    .when(disabled, |d| d.opacity(0.5))
+                    .child(control)
+                    .into_any_element()
             }
             Control::Choice { options, get, set } => {
                 let set = *set;
@@ -953,7 +1051,14 @@ impl Render for SettingsWindow {
             })
             .collect();
 
-        let mut body = v_flex().w_full();
+        // The scroll container itself: its direct children are the blocks of the section, so a jump can name one.
+        let mut body = v_flex()
+            .id("settings-body")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(Tokens::space(6.0))
+            .pb(Tokens::space(6.0));
         if searching {
             for section in &matching_sections {
                 body = body.child(
@@ -976,11 +1081,16 @@ impl Render for SettingsWindow {
                 );
             }
         } else {
+            let mut blocks = 0usize;
             if self.section == Section::Ai {
                 body = body.child(self.ai_panel.clone());
             }
-            for def in visible.iter().filter(|d| !d.key.starts_with("telemetry.")) {
+            // General: the two scan settings, then Privacy, then Updates (its two settings and the status group).
+            let in_privacy = |d: &&&SettingDef| d.key.starts_with("telemetry.");
+            let in_updates = |d: &&&SettingDef| d.key.starts_with("updates.");
+            for def in visible.iter().filter(|d| !in_privacy(d) && !in_updates(d)) {
                 body = body.child(self.render_item(def, cx));
+                blocks += 1;
             }
             if self.section == Section::General {
                 // The Privacy group: its two settings, then what is true now and "See exactly what is sent".
@@ -995,14 +1105,28 @@ impl Render for SettingsWindow {
                     privacy = privacy.child(self.render_item(def, cx));
                 }
                 privacy = privacy.children(crate::telemetry_ui::privacy_status(cx));
-                // Dev only (docs/gpui-notes.md): the group first, so a frame-one screenshot shows it.
-                if std::env::var_os("PHOTOSQUIRREL_SETTINGS_PRIVACY_FIRST").is_some() {
-                    body = body.child(privacy);
-                    body = body.children(crate::updates_ui::settings_group(cx));
-                } else {
-                    body = body.children(crate::updates_ui::settings_group(cx));
-                    body = body.child(privacy);
-                }
+                // Privacy first: the choice about reports is the first thing in General, above Updates.
+                body = body.child(privacy);
+                blocks += 1;
+            }
+            let updates_start = blocks;
+            for def in visible.iter().filter(|d| in_updates(d)) {
+                body = body.child(self.render_item(def, cx));
+                blocks += 1;
+            }
+            if self.section == Section::General {
+                let group = crate::updates_ui::settings_group(cx);
+                blocks += usize::from(group.is_some());
+                body = body.children(group);
+            }
+            if self.section == Section::General
+                && let Some(jump) = self.pending_jump.take()
+            {
+                let first = updates_start;
+                self.scroll.scroll_to_top_of_item(match jump {
+                    Jump::UpdatesStart => first,
+                    Jump::UpdatesEnd => blocks.saturating_sub(1),
+                });
             }
         }
 
@@ -1097,15 +1221,7 @@ impl Render for SettingsWindow {
                             .flex_1()
                             .min_h_0()
                             .relative()
-                            .child(
-                                div()
-                                    .id("settings-body")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .px(Tokens::space(6.0))
-                                    .pb(Tokens::space(6.0))
-                                    .child(body),
-                            )
+                            .child(body)
                             // A scroll cue: the last lines fade into the panel edge, so a section that
                             // continues below reads as scrollable. It covers only the bottom padding when
                             // scrolled to the end.

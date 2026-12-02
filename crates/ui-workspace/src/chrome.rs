@@ -750,14 +750,59 @@ pub(crate) fn status_bar(shell: &Shell, cx: &mut Context<'_, Shell>) -> AnyEleme
                 .child(t)
         }))
         .children(crate::updates_ui::status_item(cx))
-        .child(
+        .child({
+            let (label, tip) = network_note(cx);
             item()
                 .id("status-local")
+                .test_support()
+                .aria_label(SharedString::from(label))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
                 .child(Icon::new(IconName::ShieldCheck).size(Tokens::icon_sm()))
-                .child("Local only"),
-        )
+                .child(label)
+        })
         .child(item().child(concat!("v", env!("CARGO_PKG_VERSION"))))
         .into_any_element()
+}
+
+/// What the status bar says about the network, true to the settings in force: the photos never leave the machine
+/// either way, but update checks (GitHub) and anonymous reports (the collector) are requests, so "Local only" is
+/// said only while both are off.
+pub(crate) fn network_note(cx: &App) -> (&'static str, String) {
+    use ps_model::settings::{CrashReports, HealthReports, UpdateMode};
+    use ps_service::telemetry::Availability;
+    let updates = matches!(
+        crate::settings::AppSettings::get(cx).updates.mode,
+        UpdateMode::Automatic | UpdateMode::Notify
+    );
+    let reports = crate::telemetry_ui::TelemetryHub::model(cx).is_some_and(|m| {
+        let s = m.read(cx).service();
+        s.availability() == Availability::Ready
+            && (s.health() == HealthReports::On || s.crash() == CrashReports::Always)
+    });
+    match (updates, reports) {
+        (false, false) => (
+            "Local only",
+            "Nothing leaves this computer: update checks and anonymous reports are off.".to_owned(),
+        ),
+        (true, false) => (
+            "Local, update checks on",
+            "Your photos never leave this computer. PhotoSquirrel asks GitHub whether a newer version exists."
+                .to_owned(),
+        ),
+        (false, true) => (
+            "Local, reports on",
+            "Your photos never leave this computer. Anonymous reports are on: see Settings > Privacy."
+                .to_owned(),
+        ),
+        (true, true) => (
+            "Local, update checks and reports on",
+            "Your photos never leave this computer. PhotoSquirrel asks GitHub for new versions and sends \
+             anonymous reports: see Settings > Privacy."
+                .to_owned(),
+        ),
+    }
 }
 
 fn zoom_percent(cx: &App) -> i32 {

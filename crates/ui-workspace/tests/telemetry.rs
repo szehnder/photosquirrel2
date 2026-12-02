@@ -230,7 +230,10 @@ fn ps_telemetry_parse(text: &str) -> bool {
 #[gpui_kit::test]
 fn scenario_telemetry_sent_bytes_equal_shown_bytes(cx: &mut TestAppContext) {
     let dirs = Dirs::new();
-    later_start(&dirs, "[telemetry]\nhealth_reports = \"on\"\n");
+    later_start(
+        &dirs,
+        "[telemetry]\nhealth_reports = \"on\"\nconsent_endpoint = \"https://telemetry.example.test\"\n",
+    );
     init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
     let _updates = updates_recorded(cx);
     let tel = telemetry(cx, true);
@@ -264,7 +267,10 @@ fn scenario_telemetry_sent_bytes_equal_shown_bytes(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn scenario_telemetry_nothing_sent_until_the_user_says_so(cx: &mut TestAppContext) {
     let dirs = Dirs::new();
-    later_start(&dirs, "[telemetry]\ncrash_reports = \"ask\"\n");
+    later_start(
+        &dirs,
+        "[telemetry]\ncrash_reports = \"ask\"\nconsent_endpoint = \"https://telemetry.example.test\"\n",
+    );
     init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
     let _updates = updates_recorded(cx);
     let tel = telemetry(cx, true);
@@ -301,7 +307,10 @@ fn scenario_telemetry_nothing_sent_until_the_user_says_so(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn scenario_telemetry_send_transmits_the_shown_bytes(cx: &mut TestAppContext) {
     let dirs = Dirs::new();
-    later_start(&dirs, "[telemetry]\ncrash_reports = \"ask\"\n");
+    later_start(
+        &dirs,
+        "[telemetry]\ncrash_reports = \"ask\"\nconsent_endpoint = \"https://telemetry.example.test\"\n",
+    );
     init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
     let _updates = updates_recorded(cx);
     let tel = telemetry(cx, true);
@@ -324,4 +333,90 @@ fn scenario_telemetry_send_transmits_the_shown_bytes(cx: &mut TestAppContext) {
     assert!(posts[0].0.ends_with("/v1/crash"));
     assert!(!exists("telemetry-crash", &mut cx));
     let _ = UpdateMode::Off;
+}
+
+// ---- consent belongs to an address ------------------------------------------------------------------------------
+
+#[gpui_kit::test]
+fn scenario_settings_reports_switch_is_disabled_while_there_is_no_address(cx: &mut TestAppContext) {
+    let dirs = Dirs::new();
+    later_start(&dirs, "[telemetry]\nhealth_reports = \"off\"\n");
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    let _updates = updates_recorded(cx);
+    let tel = telemetry(cx, false);
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    cx.dispatch_action(ui_workspace::actions::OpenSettings);
+    cx.run_until_parked();
+    assert!(label("settings-privacy-unavailable", &mut cx).is_some());
+    // Neither the switch nor the crash choice answers anything: nobody can record an "On" that was never real.
+    click("setting-switch-telemetry.health_reports", &mut cx);
+    click("setting-choice-telemetry.crash_reports-2", &mut cx);
+    cx.run_until_parked();
+    assert_eq!(health(&mut cx), HealthReports::Off);
+    assert_eq!(
+        cx.update(|_, cx| AppSettings::get(cx).telemetry.crash_reports),
+        CrashReports::Off
+    );
+    assert_eq!(
+        cx.update(|_, cx| AppSettings::get(cx).telemetry.consent_endpoint.clone()),
+        ""
+    );
+    assert!(tel.posts().is_empty() && !tel.stored());
+}
+
+#[gpui_kit::test]
+fn scenario_telemetry_an_on_without_an_address_is_asked_again_when_one_exists(
+    cx: &mut TestAppContext,
+) {
+    // A settings file from a build that had no address: "on" and nothing recorded about where.
+    let dirs = Dirs::new();
+    later_start(
+        &dirs,
+        "[telemetry]\nhealth_reports = \"on\"\ncrash_reports = \"always\"\n",
+    );
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    let _updates = updates_recorded(cx);
+    let tel = telemetry(cx, true);
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    cx.run_until_parked();
+    assert!(
+        exists("telemetry-question", &mut cx),
+        "the old on is not an answer about this address"
+    );
+    assert_eq!(tel.service.health(), HealthReports::Undecided);
+    assert_eq!(tel.service.crash(), CrashReports::Off);
+    idle_minutes(&mut cx, 48 * 60);
+    assert!(tel.posts().is_empty() && !tel.stored());
+    // Answering records the address the answer is for.
+    click("telemetry-question-yes", &mut cx);
+    assert_eq!(health(&mut cx), HealthReports::On);
+    assert_eq!(
+        cx.update(|_, cx| AppSettings::get(cx).telemetry.consent_endpoint.clone()),
+        ps_service::telemetry::testing::TEST_HOST
+    );
+    assert_eq!(
+        cx.update(|_, cx| AppSettings::get(cx).telemetry.crash_reports),
+        CrashReports::Off,
+        "the old crash choice is withdrawn, not revived"
+    );
+}
+
+#[gpui_kit::test]
+fn scenario_telemetry_an_on_given_for_another_address_is_asked_again(cx: &mut TestAppContext) {
+    let dirs = Dirs::new();
+    later_start(
+        &dirs,
+        "[telemetry]\nhealth_reports = \"on\"\nconsent_endpoint = \"https://old.example.test\"\n",
+    );
+    init_app(cx, Arc::new(FakeBackend::small_corpus()), Some(&dirs));
+    let _updates = updates_recorded(cx);
+    let tel = telemetry(cx, true);
+    let (shell, mut cx) = open(cx);
+    wait_loaded(&shell, &mut cx);
+    cx.run_until_parked();
+    assert!(exists("telemetry-question", &mut cx));
+    assert_eq!(tel.service.health(), HealthReports::Undecided);
+    assert!(tel.posts().is_empty() && !tel.stored());
 }
