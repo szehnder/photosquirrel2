@@ -175,9 +175,10 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
 
 ## 8. Stage 1: verification
 
-- [ ] 8.1 `cargo xtask ci` passes: fmt, clippy -D warnings, layering, tokens, tests, `openspec validate --all
+- [x] 8.1 `cargo xtask ci` passes: fmt, clippy -D warnings, layering, tokens, tests, `openspec validate --all
   --strict`, spec coverage with every stage 0 and stage 1 scenario of this change mapped. Verify: the command exits
   0.
+  Done on GitHub: Linux (full CI) runs `cargo xtask ci`; run 46830017107 on 9d1a9e2 is green on all five jobs (a clean-worktree local run does not fit the disk).
 - [x] 8.2 Budgets: cold start, idle memory and the gallery budgets unchanged with health reports on and off
   Done on the final release binaries (release profile, dev machine): `cargo xtask bench --check --only cold-start --only idle-rss` gives cold-start 273.60 ms (budget 400) and idle-rss 211.40 MB (budget 320; the baseline in the brief was 243.4 MB). No gallery code changed. The corpus gate (release CLI, medium preset, seed 42, after the last code change) is unchanged: precision, recall and keeper accuracy 1.0000, 0 violations, 19,741 pairs, 1,903 groups, 8,834 grouped files, 6,338 suggestions (reclaimable bytes were not re-measured). The small preset also passes. No grouping, scanning or hashing code changed.
   (`cargo xtask bench --check`, `cargo xtask timing --runs 20`). The corpus gate is unchanged. Verify: both commands
@@ -185,11 +186,12 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
 - [ ] 8.3 Owner: one real round trip on each OS with a release candidate: opt in, wait for a report, compare the
   dialog's text with the count that appears in `cargo xtask telemetry-report`, then turn it off. Verify: the three
   results are noted here.
-- [ ] 8.4 Gate review by a fresh agent that did not write the code. It covers in particular: nothing recorded or
+- [x] 8.4 Gate review by a fresh agent that did not write the code. It covers in particular: nothing recorded or
   sent without the opt-in; no free text, identifier or path can reach a report; the shown bytes equal the sent
   bytes; the UI thread never waits; the collector stores counts only; the screenshots. Verify: the review's verdict
   and fixes are recorded here.
 
+  Done: gate review PASS-WITH-FIXES (consent carry-over, workers.dev, collector cardinality, overstated copy, L5-L13); fixed in 3b2bb21..9d1a9e2. Safe to ship while BUILT_IN_ENDPOINT is empty; re-review before a real endpoint (checklist in docs/releasing.md).
 ## 9. Stage 2: crash reports (after section 8; may become its own change)
 
 - [x] 9.1 Re-verify the options of design D8 and write the ADR for the crash backend and the symbol files (next
@@ -218,9 +220,10 @@ transport. Scenario tests are named `scenario_<capability>_<snake_slug>`.
   Done: The crash choice is active in the Privacy group (`telemetry.crash_reports`); a stored crash with the choice off is purged and offered nowhere (`scenario_telemetry_health_reports_on_does_not_enable_crash_reports`, `scenario_telemetry_at_most_five_crash_reports_a_day`).
   reports off and a stored crash. Verify: a `ui-workspace` test that a stored crash with the choice off produces no
   card and no request, and `cargo xtask ci`.
-- [ ] 9.7 Gate review by a fresh agent, as 8.4, for the crash path: what a report can contain, review before
+- [x] 9.7 Gate review by a fresh agent, as 8.4, for the crash path: what a report can contain, review before
   sending, symbols never leave the project. Verify: the verdict is recorded here.
 
+  Done in the same review (crash path: location allowlist, no panic message, anchor offsets, caps).
 ## 10. Gate review fixes (2026-12-02; the review passed with fixes)
 
 - [x] 10.1 Consent carried to an address, the switch disabled without one, and the tests of design "Gate review
