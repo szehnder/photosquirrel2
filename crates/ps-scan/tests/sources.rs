@@ -906,6 +906,31 @@ fn scenario_sources_another_drive_at_the_same_path_is_refused() {
     assert_eq!((s.status, s.other_volume), (SourceStatus::Online, false));
 }
 
+/// A refresh that returned must not hand its answer to the next refresh: the next one asks the root again. (The
+/// check's thread once published its answer before it left the table of running checks, so a refresh that came
+/// right after joined the finished check and reported the previous state.)
+#[test]
+fn a_refresh_right_after_another_asks_the_root_again() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let (e, id, uuid, recorded) = swappable(tmp.path());
+    for round in 0..100 {
+        *uuid.lock() = Some("another-drive".into());
+        let s = info_of(&e, id);
+        assert_eq!(
+            (s.status, s.other_volume),
+            (SourceStatus::Offline, true),
+            "round {round}"
+        );
+        *uuid.lock() = Some(recorded.clone());
+        let s = info_of(&e, id);
+        assert_eq!(
+            (s.status, s.other_volume),
+            (SourceStatus::Online, false),
+            "round {round}"
+        );
+    }
+}
+
 #[test]
 fn scenario_incremental_rescan_rescan_with_another_drive_at_the_path_marks_nothing_missing() {
     let _cores = shared();

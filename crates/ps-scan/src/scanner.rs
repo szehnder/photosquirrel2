@@ -180,18 +180,26 @@ struct CheckGuard {
     map: Arc<Mutex<HashMap<CheckKey, Arc<CheckSlot>>>>,
     key: CheckKey,
     slot: Arc<CheckSlot>,
+    /// What the check found; none when it panicked (the root then reads as missing).
+    answer: Option<RootState>,
 }
 
 impl CheckGuard {
-    fn finish(self, up: RootState) {
-        *self.slot.up.lock() = Some(up);
+    fn finish(mut self, up: RootState) {
+        self.answer = Some(up);
     }
 }
 
 impl Drop for CheckGuard {
     fn drop(&mut self) {
-        self.map.lock().remove(&self.key);
-        self.slot.up.lock().get_or_insert(RootState::Missing);
+        // The answer is published only once the check has left the table, under the table's lock: whoever reads
+        // an answer can be sure the next refresh will not find this finished check and join it. (Published first,
+        // a refresh that came right after the one that read the answer joined the finished check and reported the
+        // root's previous state.)
+        let mut map = self.map.lock();
+        map.remove(&self.key);
+        *self.slot.up.lock() = Some(self.answer.unwrap_or(RootState::Missing));
+        drop(map);
         self.slot.done.notify_all();
     }
 }
@@ -577,6 +585,7 @@ impl Scanner {
                         map,
                         key: k,
                         slot: mine,
+                        answer: None,
                     };
                     let up =
                         root_state(&fs, &guard.key.0, guard.key.1.as_deref(), probe.as_deref());
@@ -1239,4 +1248,39 @@ fn zone_of(opts: &ScanOptions) -> Arc<dyn ps_media::LocalZone> {
     opts.zone
         .clone()
         .unwrap_or_else(|| Arc::new(ps_media::date::os::OsZone))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished check leaves the table before anyone can read its answer: while the table is held, the answer
+    /// is not there yet, and once it is, the table no longer has the check (so the next refresh starts a new one).
+    #[test]
+    fn a_check_answer_is_published_after_the_check_left_the_table() {
+        let map: Arc<Mutex<HashMap<CheckKey, Arc<CheckSlot>>>> = Arc::default();
+        let key: CheckKey = (PathBuf::from("/drive"), None);
+        let slot = Arc::new(CheckSlot::default());
+        map.lock().insert(key.clone(), slot.clone());
+        let guard = CheckGuard {
+            map: map.clone(),
+            key: key.clone(),
+            slot: slot.clone(),
+            answer: None,
+        };
+        let table = map.lock();
+        let check = std::thread::spawn(move || guard.finish(RootState::Online));
+        {
+            let mut up = slot.up.lock();
+            let waited = slot
+                .done
+                .wait_for(&mut up, Duration::from_millis(100))
+                .timed_out();
+            assert!(waited && up.is_none(), "published while in the table");
+        }
+        drop(table);
+        check.join().expect("check");
+        assert_eq!(*slot.up.lock(), Some(RootState::Online));
+        assert!(!map.lock().contains_key(&key));
+    }
 }
