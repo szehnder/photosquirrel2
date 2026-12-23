@@ -106,3 +106,10 @@ Stacks SHALL have three budgets: `stacks-compute`, the time to compute every sta
 #### Scenario: Shot quality filled within budget
 - **WHEN** the benchmark fills in shot quality for 100,000 stored thumbnails
 - **THEN** the time is reported as the `shot-quality-fill` measurement and is within its budget
+
+### Requirement: Drive summary budget
+The drive summary SHALL have a budget, `drive-summary`: the time to compute every source's summary from the catalog on 1M files in three sources on three drives with 100,000 duplicate groups across sources and a ledger of verified library copies. It SHALL run off the interface thread.
+
+#### Scenario: Drive summary within budget
+- **WHEN** the drive summary benchmark summarizes a generated 1M-file catalog of three sources
+- **THEN** the time is reported as the `drive-summary` measurement and is within its budget
