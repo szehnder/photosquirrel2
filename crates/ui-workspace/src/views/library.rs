@@ -195,6 +195,9 @@ pub fn register(cx: &mut App) {
     });
 }
 
+/// The chip of the "only on this drive" filter (ADR-0143).
+pub const ONLY_HERE_LABEL: &str = "Only on this drive";
+
 /// The filter bar's state.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct FilterBar {
@@ -213,6 +216,9 @@ pub struct FilterBar {
     pub sources: Option<Vec<ps_model::SourceId>>,
     /// "Best of": each stack of similar shots' pick and every photo in no such stack (ADR-0135).
     pub best_of: bool,
+    /// "Only on this drive": the photos of this source that exist nowhere else (ADR-0143; set from the Sources
+    /// view's summary).
+    pub only_on: Option<ps_model::SourceId>,
 }
 
 impl FilterBar {
@@ -329,6 +335,11 @@ impl FilterBar {
             next.sources = None;
             out.push(("sources".to_owned(), sources_label(sources.len()), next));
         }
+        if self.only_on.is_some() {
+            let mut next = self.clone();
+            next.only_on = None;
+            out.push(("only-here".to_owned(), ONLY_HERE_LABEL.to_owned(), next));
+        }
         out
     }
 
@@ -347,6 +358,7 @@ impl FilterBar {
             insight: self.insight,
             dispositions: self.dispositions.clone(),
             best_of: self.best_of,
+            only_on: self.only_on,
         }
     }
 }
@@ -667,6 +679,17 @@ impl LibraryView {
         self.set_filters(f, cx);
     }
 
+    /// Show only the photos of `source` that exist nowhere else (ADR-0143): neither in the library nor, byte for
+    /// byte, on another drive, on an otherwise unfiltered Library (the Sources view's "Only on this drive").
+    pub fn show_only_here(&mut self, source: ps_model::SourceId, cx: &mut Context<'_, Self>) {
+        let f = FilterBar {
+            sort: self.filters.sort,
+            only_on: Some(source),
+            ..FilterBar::default()
+        };
+        self.set_filters(f, cx);
+    }
+
     /// While the shell reports activity (a scan, Fill in previews), re-query every 2 s keeping the top item in
     /// place; when the activity ends (or a watched Fill in previews job ended between two polls), re-query once
     /// more and read the placeholder counts again.
@@ -790,7 +813,8 @@ impl LibraryView {
             && f.insight == InsightCriteria::default()
             && f.dispositions.is_empty()
             && f.no_preview.is_none()
-            && f.sources.is_none();
+            && f.sources.is_none()
+            && f.only_on.is_none();
         let files = match (f.stacks_off, unfiltered, f.kind) {
             (false, true, None) => cx.try_global::<LibraryTotals>().map_or(0, |t| t.files),
             _ => 0,
@@ -1264,6 +1288,7 @@ impl LibraryView {
             next.dispositions.clear();
             next.no_preview = None;
             next.sources = None;
+            next.only_on = None;
             next
         };
         row = row.child(

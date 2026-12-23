@@ -675,6 +675,20 @@ impl Shell {
         }
     }
 
+    /// Open the Library on the photos of `source` that exist nowhere else (ADR-0143): the Sources view's "Only
+    /// on this drive".
+    pub fn show_only_here(
+        &mut self,
+        source: ps_model::SourceId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.show_library(LibraryMode::Grid, window, cx);
+        if let Some(lib) = crate::views::library::LibraryHub::library(cx) {
+            lib.update(cx, |l, cx| l.show_only_here(source, cx));
+        }
+    }
+
     pub fn toggle_panel(&mut self, side: Side, window: &mut Window, cx: &mut Context<'_, Self>) {
         match side {
             Side::Navigator => self.layout.navigator_open = !self.layout.navigator_open,

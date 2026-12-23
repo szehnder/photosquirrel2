@@ -124,6 +124,7 @@ the test now asserts 800 ms, and an xtask unit test keeps every `budget(...)` bo
 | `tiff-analysis-decode` | median <= 1000 ms | component | tiff-support | 319.56 ms |
 | `tiff-stream-memory` | max <= 4 MB | component | tiff-support | 0.94 MB |
 | `duplicates-list-reload` | median <= 150 ms (ADR-0133) | component | ai-filtered-duplicates | 52.38 ms |
+| `drive-summary` | median <= 5 s (ADR-0143) | component | drive-summary | 2.4 s (macOS, see below) |
 
 Recorded 2026-10-21 with `cargo xtask bench --check --update-baseline` (balanced power profile, on AC, load
 average below 2). Repeated runs on this machine vary by up to about 60% for the sub-millisecond hashing
@@ -140,6 +141,13 @@ are not in it. The process-level figure is the peak resident size quoted below.
 duplicates-list-reload` (ADR-0133): the slower of a reload after a review mark and a reload with an AI filter, on
 1M files with 100,000 groups of 3 and an insight per keeper, through the review cache. The first, uncached load of
 the same list is about 0.67 s and is not budgeted; before the cache every reload cost that (0.9 s with an AI filter).
+
+`drive-summary` was measured 2026-12-23 on the development Mac (release build, other builds running, so not a
+baseline): 2.2 to 2.8 s for every source's summary on 1M files in three sources with 100,000 groups and 180,000
+ledger rows (ADR-0143). About 0.9 s reads the file rows and groups, 0.2 s derives the dispositions, 0.15 s is the
+summary; the rest finds the rows that wait for a rescan, which in the synthetic catalog is every analysed row. No
+baseline is recorded for it yet: record one on the reference Linux machine with `cargo xtask bench --check
+--update-baseline --only drive-summary`.
 
 ### Large TIFF scans (ADR-0084, ADR-0086)
 

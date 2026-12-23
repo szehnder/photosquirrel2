@@ -70,6 +70,9 @@ pub struct GalleryQuery {
     /// "Best of" (best-of-stacks, ADR-0135): only each stack of similar shots' pick and every photo in no such
     /// stack; the other shots of every stack, and their copies, are hidden.
     pub best_of: bool,
+    /// "Only on this drive" (drive-summary, ADR-0143): only the photos of this source that are neither in the
+    /// library nor, byte for byte, on a source on another drive.
+    pub only_on: Option<crate::SourceId>,
 }
 
 /// What a grid cell needs: loaded in pages of 512 around the viewport (ADR-0018).

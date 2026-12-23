@@ -6,6 +6,7 @@
 //! - [`scans`]: scan dashboard support: ETA, run summaries, error listing, a simulated engine.
 //! - [`groups`]: duplicate groups, keeper overrides, separations and merges (change `duplicate-groups`).
 //! - [`export`]: export planning and runs with the catalog ledger, dispositions and completion reports.
+//! - [`drive_summary`]: what on each source exists nowhere else, and whether it is safe to wipe (ADR-0143).
 //! - [`ai`]: AI provider configuration, keys and consent (change `ai-insights`).
 //! - [`review`]: duplicate review list, member cards, review state, suggestion dismissal (`duplicate-review`).
 //! - [`insights`]: AI review: effective insights, corrections, filters, advisory suggestions (`ai-insights`).
@@ -22,6 +23,7 @@ pub mod ai;
 pub use ps_catalog::display;
 pub mod cleanup;
 pub mod decoders;
+pub mod drive_summary;
 pub mod export;
 pub mod export_progress;
 pub mod groups;

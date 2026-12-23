@@ -87,6 +87,18 @@ unit = "ms"
 change = "ai-filtered-duplicates"
 source = { kind = "test", package = "ps-service", test = "budgets", name = "scenario_performance_budgets_duplicates_list_reload_within_budget" }
 
+# drive-summary (ADR-0143): every source's drive summary from the catalog (files, groups, ledger, dispositions and the
+# summary; library copies taken as present) on 1M files in three sources on three drives, 100,000 duplicate groups
+# across sources and 180,000 ledger rows. Median of 3. Measured 2.2-2.8 s on the development Mac with other builds
+# running. Runs off the interface thread, when the Sources view opens, on Refresh and when a scan ends.
+[[budget]]
+name = "drive-summary"
+metric = "median"
+max = 5.0
+unit = "s"
+change = "drive-summary"
+source = { kind = "test", package = "ps-service", test = "budgets", name = "scenario_performance_budgets_drive_summary_within_budget" }
+
 # app-shell (ADR-0026): the release app with measurement flags (opens a window; skipped by `--ci`).
 # Cold start: launch to the first presented frame, median of 10 runs. Idle RSS: resident memory after 5 s idle
 # on the gallery's 1M synthetic catalog (built once, like first-gallery-frame; PHOTOSQUIRREL_SYNTHETIC_DIR moves

@@ -684,10 +684,31 @@ impl Library {
         } else {
             Some(self.disposition_matches(&query.dispositions)?)
         };
-        Ok(match (insight, disposition) {
+        let both = match (insight, disposition) {
             (Some(a), Some(b)) => Some(Arc::new(a.intersect(&b))),
             (a, b) => a.or(b),
-        })
+        };
+        let Some(source) = query.only_on else {
+            return Ok(both);
+        };
+        let only_here = self.only_here_matches(source)?;
+        Ok(Some(match both {
+            Some(b) => Arc::new(b.intersect(&only_here)),
+            None => only_here,
+        }))
+    }
+
+    /// The files of the photos that are only on `source` (drive-summary, ADR-0143): computed from the catalog
+    /// for this list; no source is read.
+    pub fn only_here_matches(&self, source: ps_model::SourceId) -> Result<Arc<ItemSet>> {
+        let report = self.scan()?.exports().drive_summary(Some(source))?;
+        Ok(Arc::new(
+            report
+                .only_here_files
+                .iter()
+                .filter_map(|f| ItemId::try_from(*f).ok())
+                .collect(),
+        ))
     }
 
     fn base_list(&self, query: &GalleryQuery) -> Result<IdList> {
