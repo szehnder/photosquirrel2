@@ -1762,3 +1762,153 @@ fn scenario_scan_progress_scan_json_names_the_folders_not_read() {
     assert!(!text.contains("could not be read:"), "{text}");
     assert!(text.contains("3 unchanged, 0 missing"), "{text}");
 }
+
+/// Two scanned drives holding the same photo (and one photo each of their own when `own`); the drive of the
+/// shared photo's keeper is then labelled "Backup 2014" and unplugged. Returns the data folder, the scratch
+/// folder, the keeper's path and the other copy's path.
+fn online_copy_setup(own: bool) -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
+    let data = tempfile::tempdir().unwrap();
+    let drives = tempfile::tempdir().unwrap();
+    let root = drives.path().canonicalize().unwrap();
+    let photo = |seed: u64| {
+        let rgb = ps_fixtures::media::photo_rgb(900, 600, seed);
+        ps_fixtures::media::encode_jpeg(&rgb, 900, 600, 90)
+    };
+    let shared = photo(140);
+    for (d, folder, seed) in [("drive-a", "DCIM", 141), ("drive-b", "Backup", 142)] {
+        std::fs::create_dir_all(root.join(d).join(folder)).unwrap();
+        std::fs::write(root.join(d).join(folder).join("IMG_0140.JPG"), &shared).unwrap();
+        if own {
+            std::fs::write(
+                root.join(d).join(folder).join(format!("IMG_{seed}.JPG")),
+                photo(seed),
+            )
+            .unwrap();
+        }
+        ok(
+            data.path(),
+            &["sources", "add", root.join(d).to_str().unwrap()],
+        );
+    }
+    ok(data.path(), &["scan"]);
+    let lib = data.path().join("Library");
+    let plan = json(&ok(
+        data.path(),
+        &[
+            "--json",
+            "export",
+            "dry-run",
+            "--library",
+            lib.to_str().unwrap(),
+        ],
+    ));
+    let files = plan["data"]["files"].as_array().unwrap();
+    assert_eq!(plan["data"]["totals"]["substituted"], Value::Null, "{plan}");
+    let keeper = files
+        .iter()
+        .map(|f| PathBuf::from(f["source_path"].as_str().unwrap()))
+        .find(|p| p.ends_with("IMG_0140.JPG"))
+        .expect("the shared photo is planned");
+    let (keeper_drive, other) = if keeper.starts_with(root.join("drive-a")) {
+        ("drive-a", root.join("drive-b/Backup/IMG_0140.JPG"))
+    } else {
+        ("drive-b", root.join("drive-a/DCIM/IMG_0140.JPG"))
+    };
+    // The keeper's drive has a label and is unplugged.
+    let c = rusqlite::Connection::open(data.path().join("catalog.db")).unwrap();
+    let n = c
+        .execute(
+            "UPDATE source SET device_hint = 'class=rotational;label=Backup 2014' WHERE id = ?1",
+            [if keeper_drive == "drive-a" { 1 } else { 2 }],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(c);
+    std::fs::rename(root.join(keeper_drive), root.join("unplugged")).unwrap();
+    (data, drives, keeper, other)
+}
+
+#[test]
+fn scenario_export_cli_dry_run_names_the_copy_read() {
+    let (data, _drives, keeper, other) = online_copy_setup(false);
+    let lib = data.path().join("Library");
+    let args = ["export", "dry-run", "--library", lib.to_str().unwrap()];
+    let v = json(&ok(data.path(), &[&["--json"], &args[..]].concat()));
+    let d = &v["data"];
+    assert_eq!(d["totals"]["files"], 1, "{v}");
+    assert_eq!(d["totals"]["substituted"], 1, "{v}");
+    assert_eq!(d["totals"]["unavailable"], 0, "{v}");
+    assert_eq!(d["drives_to_connect"].as_array().unwrap().len(), 0, "{v}");
+    let f = &d["files"][0];
+    assert_eq!(
+        f["source_path"].as_str().map(PathBuf::from),
+        Some(other.clone()),
+        "{v}"
+    );
+    assert_eq!(
+        f["instead_of"]["source_path"].as_str().map(PathBuf::from),
+        Some(keeper.clone()),
+        "{v}"
+    );
+    assert!(f["instead_of"]["file"].is_i64(), "{v}");
+    assert_ne!(f["instead_of"]["file"], f["file"], "{v}");
+    assert!(f["instead_of"]["source"].is_i64(), "{v}");
+    assert_eq!(f["instead_of"]["volume_label"], "Backup 2014", "{v}");
+    assert!(
+        f["target"].as_str().unwrap().ends_with("/IMG_0140.JPG"),
+        "{v}"
+    );
+
+    let text = String::from_utf8(ok(data.path(), &args).stdout).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("copy "))
+        .expect("a copy line");
+    assert!(line.contains(other.to_str().unwrap()), "{text}");
+    assert!(
+        line.contains(&format!("identical copy of {}", keeper.display())),
+        "{text}"
+    );
+    assert!(line.contains("\"Backup 2014\" ("), "{text}");
+    assert!(line.contains("is offline"), "{text}");
+    assert!(
+        text.contains(
+            "1 file is read from a byte-identical copy because its keeper's source is offline"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("connect to export the rest"), "{text}");
+    assert!(!lib.exists(), "the dry run writes nothing");
+
+    // The run copies from the connected drive and says so; a second run has nothing to do.
+    let run_args = ["export", "run", "--library", lib.to_str().unwrap(), "--yes"];
+    let text = String::from_utf8(ok(data.path(), &run_args).stdout).unwrap();
+    assert!(text.contains("exported 1 files"), "{text}");
+    assert!(text.contains("read from a byte-identical copy"), "{text}");
+    let v = json(&ok(data.path(), &[&["--json"], &run_args[..]].concat()));
+    assert_eq!(v["data"]["copied"], 0, "{v}");
+}
+
+#[test]
+fn export_dry_run_names_the_drive_to_connect() {
+    let (data, _drives, _keeper, _other) = online_copy_setup(true);
+    let lib = data.path().join("Library");
+    let args = ["export", "dry-run", "--library", lib.to_str().unwrap()];
+    let v = json(&ok(data.path(), &[&["--json"], &args[..]].concat()));
+    let d = &v["data"];
+    // The shared photo and the connected drive's own photo are copied; the unplugged drive's own photo waits.
+    assert_eq!(d["totals"]["files"], 2, "{v}");
+    assert_eq!(d["totals"]["substituted"], 1, "{v}");
+    assert_eq!(d["totals"]["unavailable"], 1, "{v}");
+    assert_eq!(d["unavailable"][0]["volume_label"], "Backup 2014", "{v}");
+    let drives = d["drives_to_connect"].as_array().unwrap();
+    assert_eq!(drives.len(), 1, "{v}");
+    assert_eq!(drives[0]["volume_label"], "Backup 2014", "{v}");
+    assert_eq!(drives[0]["files"], 1, "{v}");
+    let text = String::from_utf8(ok(data.path(), &args).stdout).unwrap();
+    assert!(
+        text.contains("connect to export the rest: \"Backup 2014\" (drive-"),
+        "{text}"
+    );
+    assert!(text.contains("(1 file)"), "{text}");
+}
