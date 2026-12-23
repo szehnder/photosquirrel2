@@ -64,6 +64,12 @@ to their resized or re-exported JPEG copies.
   scan again once they can be read, and photos that are really gone are marked missing then. A scan whose results
   could not be compared with, or written to, the catalog is now shown as incomplete and can be resumed, instead of
   looking finished.
+- **Export no longer waits for an unplugged drive when the same file is on a connected one.** If the best copy of
+  a photo is on a drive that is not connected and a byte-identical copy is on one that is, the export reads that
+  copy; the library file is the same and nothing is copied twice when the drive returns. The plan says how many
+  files are read this way and which drives to connect for the rest, by their label. A lesser (resized or re-saved)
+  copy is never exported instead, pairs stay whole, and videos over 256 MB still wait for their own drive. The
+  Duplicates view now marks copies that are on a drive that is not connected.
 
 ### What's new in 0.6.1
 

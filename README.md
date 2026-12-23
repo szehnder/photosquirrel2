@@ -260,6 +260,15 @@ drive at another mount point later.
   Scan again once they can be read; what is really gone is marked missing then. A scan that could not compare a
   source with the catalog, or could not write its results, ends as incomplete with the reason, and
   `scan --resume` (or **Resume**) finishes it.
+- **Exporting while a drive is unplugged.** When the best copy of a photo is on a drive that is not connected and
+  the very same file (byte for byte) is on one that is, the export reads that copy. The library gets the same
+  file under the same name, in the same dated folder; the best copy stays the best copy, and exporting again after
+  the drive is back copies nothing. The plan says how many files are read this way, and
+  `export dry-run` names each one (`instead_of` in `--json`). A photo whose only identical copies are all on
+  unplugged drives waits, and the plan names the drives to connect by their label. A resized or re-saved copy is
+  never exported in the best copy's place, a RAW+JPEG pair or Live Photo is exported whole or not at all, and
+  videos over 256 MB always wait for their own drive. Duplicates marks copies and best copies that are on a drive
+  that is not connected.
 
 ## Command line
 
