@@ -326,6 +326,12 @@ pub trait ScanBackend: Send + Sync + 'static {
         limit: usize,
     ) -> anyhow::Result<Vec<DrillRow>>;
 
+    /// Every source's drive summary (ADR-0143): what on it exists nowhere else and whether it is safe to wipe,
+    /// from the catalog (no source is read). Slow on a large catalog: call it on a background task.
+    fn drive_summaries(&self) -> anyhow::Result<Vec<DriveSummaryRow>> {
+        Ok(Vec::new())
+    }
+
     // ---- cleanup (change `quarantine-cleanup`; ADR-0024, ADR-0061) ----
 
     /// Every cleanup run, newest first.
@@ -625,6 +631,32 @@ fn cleanup_review_of(
             })
             .collect(),
     }
+}
+
+/// How a drive summary's headline reads (ADR-0143).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryTone {
+    /// Every photo has a verified copy in the library.
+    Safe,
+    /// Every photo exists elsewhere, some only as identical copies on other drives.
+    Copies,
+    /// Photos exist only here.
+    NotSafe,
+    /// Not scanned, not examined or otherwise not known.
+    Unknown,
+}
+
+/// One source's drive summary as the Sources view shows it (ADR-0143).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveSummaryRow {
+    pub id: SourceId,
+    /// The one-line statement; says "safe to wipe" only when it is.
+    pub headline: String,
+    /// The statements under it.
+    pub breakdown: Vec<String>,
+    /// Photos that are only on this drive (the Library link is offered when there are any).
+    pub only_here: u64,
+    pub tone: SummaryTone,
 }
 
 pub type SharedScanBackend = Arc<dyn ScanBackend>;
@@ -927,6 +959,27 @@ impl ScanBackend for CatalogBackend {
         })
     }
 
+    fn drive_summaries(&self) -> anyhow::Result<Vec<DriveSummaryRow>> {
+        use ps_service::drive_summary::Standing;
+        let report = self.scan()?.exports().drive_summary(None)?;
+        Ok(report
+            .drives
+            .iter()
+            .map(|row| DriveSummaryRow {
+                id: row.drive.id,
+                headline: report.headline(row),
+                breakdown: report.breakdown(row),
+                only_here: row.summary.only_here.count,
+                tone: match row.standing() {
+                    Standing::Safe => SummaryTone::Safe,
+                    Standing::Copies => SummaryTone::Copies,
+                    Standing::NotSafe => SummaryTone::NotSafe,
+                    Standing::Unknown => SummaryTone::Unknown,
+                },
+            })
+            .collect())
+    }
+
     fn report(&self, library: Option<&Path>, verify: bool) -> anyhow::Result<Option<ReportData>> {
         let scan = self.scan()?;
         let ex = scan.exports();
@@ -1195,6 +1248,10 @@ pub struct DemoBackend {
     pub sources_delay: Mutex<std::time::Duration>,
     /// Volume facts of simulated sources (ADR-0139): label, last seen, another drive at the path (tests).
     pub drives: Mutex<HashMap<SourceId, (Option<String>, Option<i64>, bool)>>,
+    /// Drive summaries of simulated sources (ADR-0143; tests).
+    pub summaries: Mutex<Vec<DriveSummaryRow>>,
+    /// `drive_summaries` calls received (tests).
+    pub summary_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// An in-memory cleanup run for [`DemoBackend`]: selecting and discarding change only these rows.
@@ -1350,6 +1407,8 @@ impl DemoBackend {
             sources_calls: std::sync::atomic::AtomicUsize::new(0),
             sources_delay: Mutex::new(std::time::Duration::ZERO),
             drives: Mutex::new(HashMap::new()),
+            summaries: Mutex::new(Vec::new()),
+            summary_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1925,6 +1984,12 @@ impl ScanBackend for DemoBackend {
             r.verified = verify;
             r
         }))
+    }
+
+    fn drive_summaries(&self) -> anyhow::Result<Vec<DriveSummaryRow>> {
+        self.summary_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Self::lock(&self.summaries).clone())
     }
 
     fn drill(&self, _: &Path, q: &DrillQuery, limit: usize) -> anyhow::Result<Vec<DrillRow>> {

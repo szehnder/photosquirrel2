@@ -14,7 +14,7 @@ use ui_theme::{Colors, Tokens};
 
 use crate::assets::IconName;
 use crate::inspector::format_count;
-use crate::scan_backend::SourceRow;
+use crate::scan_backend::{DriveSummaryRow, SourceRow, SummaryTone};
 use crate::service::Loadable;
 use crate::views::kit::{self, Tone};
 use crate::views::scan::{ScanHub, ScanMonitor};
@@ -30,6 +30,13 @@ pub struct SourcesView {
     /// The monitor's selection hint last applied (D7: sources an add did not scan are selected once).
     hint_applied: u64,
     confirm_remove: Option<SourceId>,
+    /// Each source's drive summary (ADR-0143), read in the background when the view opens, after Refresh and
+    /// when a scan ends.
+    summaries: HashMap<SourceId, DriveSummaryRow>,
+    /// Sources whose breakdown is open.
+    expanded: HashSet<SourceId>,
+    /// A scan was active at the monitor's last notification (its end reads the summaries again).
+    was_active: bool,
     /// Render cost of recent frames (the constant-cost check reads it).
     pub frame_times: Vec<Duration>,
     _sub: Option<Subscription>,
@@ -39,8 +46,15 @@ impl SourcesView {
     pub fn new(cx: &mut Context<'_, Self>) -> Self {
         let monitor = ScanHub::monitor(cx);
         let sub = monitor.as_ref().map(|m| {
-            cx.observe(m, |_, m, cx| {
-                m.update(cx, |m, cx| m.ensure_sampling(cx));
+            cx.observe(m, |this, m, cx| {
+                let active = m.update(cx, |m, cx| {
+                    m.ensure_sampling(cx);
+                    m.is_active()
+                });
+                if this.was_active && !active {
+                    this.load_summaries(cx);
+                }
+                this.was_active = active;
                 cx.notify()
             })
         });
@@ -52,14 +66,48 @@ impl SourcesView {
                 m.ensure_sampling(cx);
             });
         }
-        Self {
+        let mut this = Self {
             monitor,
             selected: None,
             hint_applied: 0,
             confirm_remove: None,
+            summaries: HashMap::new(),
+            expanded: HashSet::new(),
+            was_active: false,
             frame_times: Vec::new(),
             _sub: sub,
+        };
+        this.load_summaries(cx);
+        this
+    }
+
+    /// Read every source's drive summary in the background (catalog only; ADR-0143). The summaries shown stay
+    /// until the new ones arrive.
+    pub fn load_summaries(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(backend) = self.monitor.as_ref().map(|m| m.read(cx).backend().clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_spawn(async move { backend.drive_summaries() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match rows {
+                    Ok(rows) => this.summaries = rows.into_iter().map(|r| (r.id, r)).collect(),
+                    Err(e) => log::warn!("drive summaries: {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open or close a source's breakdown.
+    pub fn toggle_breakdown(&mut self, id: SourceId, cx: &mut Context<'_, Self>) {
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
         }
+        cx.notify();
     }
 
     pub fn monitor(&self) -> Option<&Entity<ScanMonitor>> {
@@ -131,6 +179,7 @@ impl SourcesView {
                 m.recheck_sources(crate::views::scan::Recheck::Asked, cx);
             });
         }
+        self.load_summaries(cx);
     }
 
     pub fn toggle(&mut self, id: SourceId, cx: &mut Context<'_, Self>) {
@@ -236,6 +285,79 @@ impl SourcesView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The drive summary under a source's row (ADR-0143): the one-line statement, a Details control, and when
+    /// open the breakdown with the link to the photos that are only on this drive.
+    fn summary_block(
+        &self,
+        id: SourceId,
+        colors: &Colors,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let s = self.summaries.get(&id)?;
+        let open = self.expanded.contains(&id);
+        let tone = match s.tone {
+            SummaryTone::Safe => colors.tone_text(colors.success),
+            SummaryTone::Copies | SummaryTone::NotSafe => colors.tone_text(colors.warning),
+            SummaryTone::Unknown => colors.text_muted,
+        };
+        let mut block = v_flex().w_full().gap(Tokens::space(1.5)).child(
+            h_flex()
+                .w_full()
+                .gap(Tokens::space(2.0))
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("source-summary-{}", id.0)))
+                        .test_support()
+                        .aria_label(SharedString::from(s.headline.clone()))
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(Tokens::text_sm())
+                        .text_color(tone)
+                        .child(s.headline.clone()),
+                )
+                .child(kit::button(
+                    format!("source-summary-toggle-{}", id.0),
+                    if open { "Hide details" } else { "Details" },
+                    None,
+                    Tone::Ghost,
+                    kit::on(cx.listener(move |this, _, _, cx| this.toggle_breakdown(id, cx))),
+                    cx,
+                )),
+        );
+        if open {
+            let mut lines = v_flex()
+                .id(SharedString::from(format!("source-breakdown-{}", id.0)))
+                .test_support()
+                .aria_label(SharedString::from(s.breakdown.join(
+                    "
+",
+                )))
+                .w_full()
+                .gap(Tokens::space(1.0))
+                .p(Tokens::space(3.0))
+                .rounded(Tokens::RADIUS_MD)
+                .bg(colors.raised)
+                .text_size(Tokens::text_sm())
+                .text_color(colors.text_muted);
+            for line in &s.breakdown {
+                lines = lines.child(div().child(line.clone()));
+            }
+            if s.only_here > 0 {
+                lines = lines.child(h_flex().child(kit::button(
+                    format!("source-only-here-{}", id.0),
+                    only_here_label(s.only_here),
+                    Some(IconName::Image),
+                    Tone::Secondary,
+                    kit::on(move |_, window, cx: &mut App| show_only_here(id, window, cx)),
+                    cx,
+                )));
+            }
+            block = block.child(lines);
+        }
+        Some(block.into_any_element())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -452,6 +574,7 @@ impl SourcesView {
                     })
                     .children(actions),
             )
+            .children(self.summary_block(id, colors, cx))
             .when(confirming, |d| {
                 d.child(
                     h_flex()
@@ -741,6 +864,24 @@ impl Render for SourcesView {
             self.frame_times.drain(..256);
         }
         el
+    }
+}
+
+/// The link from a source's breakdown to its photos that exist nowhere else: "Show the 57 photos only on this drive".
+pub fn only_here_label(n: u64) -> String {
+    if n == 1 {
+        "Show the 1 photo only on this drive".into()
+    } else {
+        format!("Show the {} photos only on this drive", format_count(n))
+    }
+}
+
+/// Open the Library on the photos of `source` that exist nowhere else (ADR-0143), from a click inside a view.
+pub fn show_only_here(source: SourceId, window: &mut Window, cx: &mut App) {
+    if let Some(shell) = crate::shell::Shell::for_window(window, cx) {
+        window.defer(cx, move |window, cx| {
+            shell.update(cx, |s, cx| s.show_only_here(source, window, cx));
+        });
     }
 }
 
