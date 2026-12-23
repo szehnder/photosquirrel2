@@ -75,6 +75,13 @@ to their resized or re-exported JPEG copies.
   other seek. The second folder's row shows no readers until the first is done. Folders on different drives are
   still read at the same time.
 
+- **"Is this drive safe to wipe?" has an answer.** Under every source, the Sources view now says how many of its
+  photos exist nowhere else, how many are also on which other drive (connected or not) and how many are already in
+  the library, before any export and without reading the drive. "Safe to wipe" is said only when every photo on the
+  drive has a verified copy in the library; identical copies on other drives are named separately, and a resized
+  copy elsewhere never counts as a copy of an original. *Show the photos only on this drive* opens them in the
+  Library. On the command line: `photosquirrel-cli sources summary`.
+
 ### What's new in 0.6.1
 
 - **Updates arrive gradually, and there is a beta channel.** A new release is offered to a few installations first

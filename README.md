@@ -57,6 +57,10 @@ and copies those best copies into one clean library folder ready for Apple Photo
 - **Copies a clean library.** Folders by date, presets for Apple Photos, Google Photos and Lightroom, optional XMP
   sidecars. A completion report accounts for every file found: exported, covered by a better copy, excluded,
   pending, unreadable or missing.
+- **Tells you what is only on a drive.** For every folder or drive you added, before any export: how many photos
+  exist nowhere else, how many are also on which other drive (connected or not) and how many are already in the
+  library. It says "safe to wipe" only when every photo on the drive has a verified copy in the library. See
+  [Is this drive safe to wipe?](#is-this-drive-safe-to-wipe).
 - **Optional AI descriptions, local first.** See [AI insights](#ai-insights-optional).
 - **Optional, reversible cleanup.** Move the files of a drive that are already safe in your library into a
   quarantine folder on that drive, and undo it whenever you like. See [Freeing up space](#freeing-up-space-optional).
@@ -279,6 +283,7 @@ to any command for machine-readable output.
 ```sh
 photosquirrel-cli sources add /Volumes/Backup         # add a source (instant, read-only; not scanned yet)
 photosquirrel-cli scan                                # scan; Ctrl-C cancels, `scan --resume` continues
+photosquirrel-cli sources summary                     # per drive: what is only there, and is it safe to wipe
 photosquirrel-cli groups list                         # duplicate groups and the space they take
 photosquirrel-cli groups list --pets --unreviewed     # only groups the AI saw pets in, not reviewed yet
 photosquirrel-cli groups suggestions                  # similar shots, each with why it was kept apart
@@ -462,6 +467,32 @@ lacks, a damaged clip) shows "poster frame failed" with ffmpeg's error and is no
 again** in the "Why no preview?" dialog (or `previews fill --reason poster_failed`) runs ffmpeg once more on each
 such video, for example after updating ffmpeg. A call that times out, or whose drive is unplugged during it, leaves
 the video waiting for the next run; an ffmpeg that cannot be started counts as no ffmpeg.
+
+## Is this drive safe to wipe?
+
+Under every source, the Sources view says in one line where its photos stand, and **Details** opens the numbers.
+`photosquirrel-cli sources summary` prints the same (`--json` for scripts). It needs no export and reads nothing
+from the drive: it is worked out from what the last scan found, so it also answers for a drive that is not
+connected, and it is as old as that scan.
+
+- **Only on this drive**: photos that are neither in your library nor, byte for byte, on another drive. *Show the N
+  photos only on this drive* opens them in the Library.
+- **Also on another drive**: per drive, how many photos it holds with exactly the same bytes, and how many of those
+  are not in the library yet.
+- **In the library**: photos an export copied and verified, or whose best copy it did, and whose library file is
+  still there.
+
+What counts as "the same photo" here is deliberately strict: **the same bytes**. A resized or re-saved version on
+another drive is not a copy of an original, so the original still counts as only on this drive (the details say how
+many have such another version, and for how many it is the better one). Another folder of the same drive is not
+"another drive". Videos over 256 MB are never counted as copies of each other. Caches, icons and files you excluded
+are counted separately and never hold a drive back.
+
+PhotoSquirrel says **"Safe to wipe"** only when every photo on the drive has a verified copy in the library, a scan
+of it has finished and no file is unexamined or unreadable. If instead every photo is in the library *or* on other
+drives, it says so in other words, names those drives and adds "safe to wipe only while those copies are kept".
+Otherwise it says what stands against it. It never wipes or deletes anything itself; to re-check the library's
+copies bit by bit first, use Verify in Reports (`photosquirrel-cli report --verify`).
 
 ## Freeing up space (optional)
 
