@@ -26,6 +26,14 @@ blake3.workspace = true
 # `statfs`: whether the filesystem keeps file ids (ADR-0112).
 rustix.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# `getattrlist`: the volume UUID and label (ADR-0139).
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Volume serial number, label, drive type and the seek-penalty query (ADR-0139).
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [dev-dependencies]
 # `frame::set_frame_identity_enabled`, the frame-identity test hook (ADR-0105).
 ps-model = { workspace = true, features = ["test-hooks"] }

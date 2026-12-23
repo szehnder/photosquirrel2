@@ -46,5 +46,5 @@ pub use options::{
 pub use pipeline::{CHUNK, undecoded_from};
 pub use post::{GroupEngine, RegroupReport};
 pub use report::{RunSummary, SourceSummary};
-pub use scanner::{AddedSource, Confirmation, Scanner, SourceInfo};
+pub use scanner::{AddedSource, Confirmation, RootState, Scanner, SourceInfo};
 pub use upgrade::{HashUpgradeReport, upgrade_hashes, upgrade_hashes_current};

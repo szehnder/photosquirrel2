@@ -6409,6 +6409,7 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "crossbeam-channel",
+ "libc",
  "log",
  "parking_lot",
  "ps-catalog",
@@ -6424,6 +6425,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -60,7 +60,12 @@ fn scenario_sources_add_a_source() {
     // A rescan of the measured source records nothing again.
     let before = s.clone();
     completed(&e.scan(&[s.id]));
-    assert_eq!(e.s().sources().expect("sources")[0], before);
+    // (Only the time the source was last seen moves, ADR-0139.)
+    let after = ps_scan::SourceInfo {
+        last_seen_ms: before.last_seen_ms,
+        ..e.s().sources().expect("sources")[0].clone()
+    };
+    assert_eq!(after, before);
 }
 
 /// A tree of `files` small files spread over `a/`, `a/b/c/d/` and `x/`, plus, when `deep`, folders below the
@@ -176,6 +181,11 @@ fn scenario_sources_relink_after_an_interrupted_first_scan() {
     let root = small_drive(tmp.path(), "drive");
     let e = env_with(ps_scan::ScanOptions {
         read_delay: Some(std::time::Duration::from_millis(20)),
+        // One reader, whatever disk the test runs on (macOS and Windows report solid state since ADR-0139, and a
+        // dozen files read eight at a time are done before the cancel).
+        device_class: Some(std::sync::Arc::new(|_: &Path| {
+            ps_model::DeviceClass::Rotational
+        })),
         ..ps_scan::ScanOptions::default()
     });
     let id = e.add(&root);
@@ -580,12 +590,13 @@ fn scenario_sources_source_added_before_the_fix_gains_its_identity() {
         assert_eq!(after.device_hint, Some(hint));
     }
     // Another scan changes nothing but the hint's `ids=` part (a scan records whether the file ids are stable on a
-    // hint that does not say yet, as on a volume where nothing else could be identified).
+    // hint that does not say yet, as on a volume where nothing else could be identified) and its `seen=` part (the
+    // time the source was last found online, ADR-0139).
     completed(&e.scan(&[id]));
     let without_ids = |r: ps_catalog::SourceRecord| ps_catalog::SourceRecord {
         device_hint: r.device_hint.map(|h| {
             h.split(';')
-                .filter(|p| !p.starts_with("ids="))
+                .filter(|p| !p.starts_with("ids=") && !p.starts_with("seen="))
                 .collect::<Vec<_>>()
                 .join(";")
         }),
@@ -827,4 +838,174 @@ fn scenario_sources_timeout_during_a_scan_keeps_the_stored_status() {
     e.instr
         .stall_stat(&e.root(slow_id), std::time::Duration::from_millis(800));
     assert_eq!(status_of(&e, slow_id), SourceStatus::Offline);
+}
+
+/// A scanner whose volume probe a test steers (a drive swap on any platform), a source on a small drive, and the
+/// UUID that stands for that drive: the one the platform recorded when it found one, else `drive-1`.
+fn swappable(
+    tmp: &Path,
+) -> (
+    Env,
+    ps_model::SourceId,
+    std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    String,
+) {
+    let root = small_drive(tmp, "drive");
+    let uuid = std::sync::Arc::new(parking_lot::Mutex::new(Some("drive-1".to_string())));
+    let probe = uuid.clone();
+    let e = env_with(ps_scan::ScanOptions {
+        volume_uuid: Some(std::sync::Arc::new(move |_: &Path| probe.lock().clone())),
+        ..ps_scan::ScanOptions::default()
+    });
+    let id = e.add(&root);
+    let w = e.s().catalog().writer();
+    w.submit(ps_catalog::Command::SetVolumeIdentity {
+        source: id,
+        volume_uuid: Some("drive-1".into()),
+        device_hint: None,
+    })
+    .expect("submit");
+    w.flush().expect("flush");
+    let recorded = e.readers().sources().expect("records")[0]
+        .volume_uuid
+        .clone()
+        .expect("a recorded volume");
+    *uuid.lock() = Some(recorded.clone());
+    (e, id, uuid, recorded)
+}
+
+fn info_of(e: &Env, id: ps_model::SourceId) -> ps_scan::SourceInfo {
+    e.s()
+        .refresh_sources()
+        .expect("refresh")
+        .into_iter()
+        .find(|s| s.id == id)
+        .expect("source")
+}
+
+#[test]
+fn scenario_sources_another_drive_at_the_same_path_is_refused() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let (e, id, uuid, recorded) = swappable(tmp.path());
+    let s = info_of(&e, id);
+    assert_eq!((s.status, s.other_volume), (SourceStatus::Online, false));
+    // The folder is there, on another volume: offline, and said to be another drive (the re-link hint).
+    *uuid.lock() = Some("another-drive".into());
+    let s = info_of(&e, id);
+    assert_eq!((s.status, s.other_volume), (SourceStatus::Offline, true));
+    assert_eq!(s.volume_uuid.as_deref(), Some(recorded.as_str()), "kept");
+    // A folder that is not there is offline without that mark.
+    let away = tmp.path().join("away");
+    ps_fixtures::scratch::rename(e.root(id), &away).expect("unplug");
+    let s = info_of(&e, id);
+    assert_eq!((s.status, s.other_volume), (SourceStatus::Offline, false));
+    ps_fixtures::scratch::rename(&away, e.root(id)).expect("replug");
+    // The recorded volume is back.
+    *uuid.lock() = Some(recorded);
+    let s = info_of(&e, id);
+    assert_eq!((s.status, s.other_volume), (SourceStatus::Online, false));
+}
+
+#[test]
+fn scenario_incremental_rescan_rescan_with_another_drive_at_the_path_marks_nothing_missing() {
+    let _cores = shared();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let (e, id, uuid, recorded) = swappable(tmp.path());
+    completed(&e.scan(&[id]));
+    let before = e.files(id);
+    assert!(!before.is_empty());
+    let groups = |e: &Env| e.s().regroup().expect("regroup");
+    let grouped = groups(&e);
+    // Another drive at the path: other folders, other files, none of the catalogued paths.
+    let root = e.root(id);
+    let away = tmp.path().join("away");
+    ps_fixtures::scratch::rename(&root, &away).expect("unplug");
+    copy_tree(
+        &corpus().root.join("drive-b").join("Backup 2016"),
+        &root.join("Holiday"),
+    );
+    *uuid.lock() = Some("another-drive".into());
+    let s = e.scan(&[id]);
+    completed(&s);
+    assert_eq!(s.incomplete_sources, vec![id], "not scanned: {s:#?}");
+    assert_eq!(s.diff.missing, 0, "{:?}", s.diff);
+    assert_eq!(s.diff.new, 0, "{:?}", s.diff);
+    let after = e.files(id);
+    assert_eq!(
+        after, before,
+        "every row as it was, none of the other drive's"
+    );
+    assert!(after.values().all(|f| f.missing_since_ms.is_none()));
+    assert_eq!(groups(&e).groups, grouped.groups, "groups as they were");
+    // The drive comes back: a rescan finds everything where it was.
+    let other = tmp.path().join("other");
+    ps_fixtures::scratch::rename(&root, &other).expect("unplug the other");
+    ps_fixtures::scratch::rename(&away, &root).expect("replug");
+    *uuid.lock() = Some(recorded);
+    let s = e.scan(&[id]);
+    completed(&s);
+    assert!(s.incomplete_sources.is_empty(), "{s:#?}");
+    assert_eq!((s.diff.missing, s.diff.new, s.diff.changed), (0, 0, 0));
+}
+
+#[test]
+fn scenario_sources_label_and_last_seen_reported() {
+    let _cores = shared();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as i64
+    };
+    let e = env();
+    let t0 = now();
+    let id = e.add(&root);
+    let added = e.s().sources().expect("sources")[0].clone();
+    // The label is the one the platform reports for the volume (none where it has none).
+    assert_eq!(
+        added.volume_label,
+        ps_scan::source::volume_info(&e.root(id)).label
+    );
+    assert!(added.last_seen_ms.is_some_and(|t| t >= t0), "{added:?}");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let t1 = now();
+    completed(&e.scan(&[id]));
+    let scanned = e.s().sources().expect("sources")[0].clone();
+    assert!(scanned.last_seen_ms.is_some_and(|t| t >= t1), "{scanned:?}");
+    assert_eq!(scanned.volume_label, added.volume_label);
+    // The other facts of the hint are still read.
+    assert_eq!(scanned.device, added.device);
+    assert_eq!(scanned.stable_file_ids, added.stable_file_ids);
+}
+
+#[test]
+fn scenario_sources_last_seen_does_not_advance_while_offline() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = small_drive(tmp.path(), "drive");
+    let e = env();
+    let id = e.add(&root);
+    // Last seen long ago.
+    let w = e.s().catalog().writer();
+    w.submit(ps_catalog::Command::SetSourceSeen {
+        source: id,
+        at_ms: 1_000,
+    })
+    .expect("submit");
+    w.flush().expect("flush");
+    let away = tmp.path().join("away");
+    ps_fixtures::scratch::rename(&root, &away).expect("unplug");
+    for _ in 0..2 {
+        let s = info_of(&e, id);
+        assert_eq!(s.status, SourceStatus::Offline);
+        assert_eq!(s.last_seen_ms, Some(1_000), "not seen: not advanced");
+    }
+    ps_fixtures::scratch::rename(&away, &root).expect("replug");
+    assert_eq!(info_of(&e, id).status, SourceStatus::Online);
+    let seen = e.s().sources().expect("sources")[0].last_seen_ms;
+    assert!(seen.is_some_and(|t| t > 1_000), "seen again: {seen:?}");
+    // Seen a moment ago: another look does not write again.
+    let _ = info_of(&e, id);
+    assert_eq!(e.s().sources().expect("sources")[0].last_seen_ms, seen);
 }
