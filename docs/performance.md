@@ -125,6 +125,7 @@ the test now asserts 800 ms, and an xtask unit test keeps every `budget(...)` bo
 | `tiff-stream-memory` | max <= 4 MB | component | tiff-support | 0.94 MB |
 | `duplicates-list-reload` | median <= 150 ms (ADR-0133) | component | ai-filtered-duplicates | 52.38 ms |
 | `drive-summary` | median <= 5 s (ADR-0143) | component | drive-summary | 2.4 s (macOS, see below) |
+| `rescan-identical-backup` | median <= 1 ms per file (ADR-0144) | component | identical-copy-reuse | 0.17 ms (macOS, see below) |
 
 Recorded 2026-10-21 with `cargo xtask bench --check --update-baseline` (balanced power profile, on AC, load
 average below 2). Repeated runs on this machine vary by up to about 60% for the sub-millisecond hashing
@@ -148,6 +149,12 @@ ledger rows (ADR-0143). About 0.9 s reads the file rows and groups, 0.2 s derive
 summary; the rest finds the rows that wait for a rescan, which in the synthetic catalog is every analysed row. The
 baseline value (2.35 s) was recorded there with `cargo xtask bench --check --update-baseline --only drive-summary`;
 record it again on the reference Linux machine.
+
+`rescan-identical-backup` was measured 2026-12-23 on the same Mac (release, 17 workers, warm cache, other builds
+running): a source of 2,000 paths that are byte copies of 50 already scanned 12 MP JPEGs scans in 0.28 s, 0.14 ms per
+file or about 7,200 files per second, the regroup and the shot-quality pass included (0.17 ms in the run that
+recorded the baseline value). With every copy decoded again, as before ADR-0144, the same scan takes 3.31 s:
+1.65 ms per file, 604 files per second. The test prints both. Record the baseline again on the reference machine.
 
 ### Large TIFF scans (ADR-0084, ADR-0086)
 

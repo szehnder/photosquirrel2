@@ -140,6 +140,18 @@ unit = "s"
 change = "scanning"
 source = { kind = "test", package = "ps-scan", test = "budgets", name = "scenario_incremental_rescan_no_change_rescan_under_4_s" }
 
+# identical-copy-reuse (ADR-0144): scanning a second source that is a byte copy of one already scanned (2,000 paths
+# over 50 distinct 12 MP JPEGs, warm cache): wall time per file, the regroup and the shot-quality pass included; the
+# copies take the catalogued hashes and the stored preview instead of being decoded. Median of 3. Measured 0.14 ms
+# per file (7,200 files/s) on the development Mac against 1.65 ms (604 files/s) with every copy decoded.
+[[budget]]
+name = "rescan-identical-backup"
+metric = "median"
+max = 1.0
+unit = "ms"
+change = "identical-copy-reuse"
+source = { kind = "test", package = "ps-scan", test = "budgets", name = "scenario_scanning_identical_backup_scan_within_budget" }
+
 [[budget]]
 name = "control-latency-p95"
 metric = "p95"

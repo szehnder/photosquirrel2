@@ -62,13 +62,9 @@ fn warm(root: &Path) {
     }
 }
 
-#[test]
-fn scenario_scanning_analysis_throughput_within_budget() {
-    let _cores = exclusive();
-    let files = env_count("PS_SCAN_BENCH_FILES", 2_000, 200);
-    // 50 distinct 12 MP camera JPEGs, hard-linked to `files` paths: every path is analyzed in full while the
-    // page cache holds only the distinct contents.
-    let distinct = cached("ps-scan-bench-12mp-distinct", |d| {
+/// 50 distinct 12 MP camera JPEGs, generated once.
+fn distinct_12mp() -> PathBuf {
+    cached("ps-scan-bench-12mp-distinct", |d| {
         for i in 0..50u64 {
             let jpeg = ps_fixtures::media::jpeg_with_exif(
                 4000,
@@ -79,9 +75,11 @@ fn scenario_scanning_analysis_throughput_within_budget() {
             );
             ps_fixtures::scratch::write(d.join(format!("d{i:02}.jpg")), &jpeg).expect("write");
         }
-    });
-    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
-    let root = tmp.path().join("12mp");
+    })
+}
+
+/// `files` paths under `root`, 100 per folder, hard-linked to the distinct JPEGs in turn.
+fn link_tree(distinct: &Path, root: &Path, files: usize) {
     for i in 0..files {
         let dir = root.join(format!("{:02}", i / 100));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -91,11 +89,78 @@ fn scenario_scanning_analysis_throughput_within_budget() {
         )
         .expect("link");
     }
+}
+
+/// identical-copy-reuse (ADR-0144): the scan of a second source that is a byte copy of one already scanned. The
+/// same scan with every file decoded is measured beside it and printed, not budgeted.
+#[test]
+fn scenario_scanning_identical_backup_scan_within_budget() {
+    let _cores = exclusive();
+    let files = env_count("PS_SCAN_BACKUP_FILES", 2_000, 200);
+    let distinct = distinct_12mp();
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
+    let original = tmp.path().join("original");
+    let backup = tmp.path().join("backup");
+    // The original holds each photo once; the backup is `files` byte copies of them under other paths.
+    link_tree(&distinct, &original, 50);
+    link_tree(&distinct, &backup, files);
+    warm(&distinct);
+    let run = |reuse: bool| {
+        let e = env_with(ScanOptions {
+            device_class: Some(std::sync::Arc::new(|_: &Path| {
+                ps_model::DeviceClass::SolidState
+            })),
+            reuse_identical: reuse,
+            ..ScanOptions::default()
+        });
+        let a = e.add(&original);
+        completed(&e.scan(&[a]));
+        let b = e.add(&backup);
+        let t = Instant::now();
+        let s = e.scan(&[b]);
+        let wall = t.elapsed();
+        completed(&s);
+        assert_eq!(s.stages.thumbed as usize, files, "{s:?}");
+        assert_eq!(s.reused as usize, if reuse { files } else { 0 }, "{s:?}");
+        wall
+    };
+    let decoded = run(false);
+    let mut reused: Vec<Duration> = (0..3).map(|_| run(true)).collect();
+    println!("identical backup of {files} 12 MP JPEGs, taken over: {reused:?}");
+    reused.sort();
+    let median = reused[reused.len() / 2];
+    let per = |d: Duration| d.as_secs_f64() * 1e3 / files as f64;
+    println!(
+        "decoded again: {:.2} s = {:.2} ms per file = {:.0} files/s; taken over: {:.2} s = {:.2} ms per file = {:.0} files/s ({:.1}x) on {} CPU workers",
+        decoded.as_secs_f64(),
+        per(decoded),
+        files as f64 / decoded.as_secs_f64(),
+        median.as_secs_f64(),
+        per(median),
+        files as f64 / median.as_secs_f64(),
+        decoded.as_secs_f64() / median.as_secs_f64(),
+        ps_scan::default_cpu_threads()
+    );
+    budget("rescan-identical-backup", per(median), "ms", 1.0);
+}
+
+#[test]
+fn scenario_scanning_analysis_throughput_within_budget() {
+    let _cores = exclusive();
+    let files = env_count("PS_SCAN_BENCH_FILES", 2_000, 200);
+    // 50 distinct 12 MP camera JPEGs, hard-linked to `files` paths: every path is analyzed in full while the
+    // page cache holds only the distinct contents.
+    let distinct = distinct_12mp();
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
+    let root = tmp.path().join("12mp");
+    link_tree(&distinct, &root, files);
     warm(&distinct);
     let e = env_with(ScanOptions {
         device_class: Some(std::sync::Arc::new(|_: &Path| {
             ps_model::DeviceClass::SolidState
         })),
+        // Every path is decoded: this budget is the analysis, not the reuse of ADR-0144.
+        reuse_identical: false,
         ..ScanOptions::default()
     });
     let id = e.add(&root);
