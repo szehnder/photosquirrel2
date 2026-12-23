@@ -425,10 +425,17 @@ fn summary_card(
                     .text_size(Tokens::text_sm())
                     .text_color(colors.warning)
                     .child(Icon::new(IconName::WifiOff).size(Tokens::icon_sm()))
-                    .child(format!(
-                        "Incomplete (went offline): {}. Their unfinished files are picked up next time.",
-                        incomplete.join(", ")
-                    )),
+                    .child(match o.problems.first() {
+                        // Not offline: the comparison with the catalog or a catalog write failed.
+                        Some(problem) => format!(
+                            "Incomplete: {}. {problem}. Scan again to finish.",
+                            incomplete.join(", ")
+                        ),
+                        None => format!(
+                            "Incomplete (went offline): {}. Their unfinished files are picked up next time.",
+                            incomplete.join(", ")
+                        ),
+                    }),
             )
         })
         .when(o.redated > 0, |d| {
