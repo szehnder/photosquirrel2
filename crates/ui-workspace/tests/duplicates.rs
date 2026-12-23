@@ -2257,3 +2257,102 @@ fn scenario_duplicate_review_a_duplicate_group_in_a_stack(cx: &mut TestAppContex
         })
     });
 }
+
+/// Two drives holding the same photo, scanned; the keeper's drive is then labelled "Backup 2014", unplugged and
+/// found offline by a refresh. Returns the scratch folder and the data folder.
+fn offline_keeper_catalog() -> (tempfile::TempDir, PathBuf) {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(base).unwrap();
+    let tmp = tempfile::tempdir_in(base).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let rgb = ps_fixtures::media::photo_rgb(900, 600, 2014);
+    let jpeg = ps_fixtures::media::encode_jpeg(&rgb, 900, 600, 90);
+    for (d, folder) in [("drive-a", "DCIM"), ("drive-b", "Backup")] {
+        std::fs::create_dir_all(root.join(d).join(folder)).unwrap();
+        std::fs::write(root.join(d).join(folder).join("IMG_2014.JPG"), &jpeg).unwrap();
+    }
+    let data = root.join("data");
+    let keeper_source = {
+        let scan =
+            ps_service::scan::ScanService::open(&data, ps_service::scan::ScanOptions::default())
+                .unwrap();
+        scan.add_source(&root.join("drive-a")).unwrap();
+        scan.add_source(&root.join("drive-b")).unwrap();
+        scan.start(&[]).unwrap();
+        scan.wait().unwrap();
+        let groups = scan.engine().catalog().read().group_memberships().unwrap();
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let keeper = groups[0].2[0];
+        let rec = scan
+            .engine()
+            .catalog()
+            .read()
+            .file_by_id(keeper)
+            .unwrap()
+            .unwrap();
+        let source = rec.key.source;
+        let drive = if source.0 == 1 { "drive-a" } else { "drive-b" };
+        std::fs::rename(root.join(drive), root.join("unplugged")).unwrap();
+        let sources = scan.refresh_sources().unwrap();
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.id == source && s.status != ps_model::SourceStatus::Online)
+        );
+        source
+    };
+    let c = rusqlite::Connection::open(data.join("catalog.db")).unwrap();
+    let n = c
+        .execute(
+            "UPDATE source SET device_hint = 'class=rotational;label=Backup 2014' WHERE id = ?1",
+            [keeper_source.0],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(c);
+    (tmp, data)
+}
+
+#[gpui_kit::test]
+fn scenario_duplicate_review_offline_member_and_keeper_are_marked(cx: &mut TestAppContext) {
+    let (_tmp, data) = offline_keeper_catalog();
+    let (_backend, _shell, view, mut cx) = open_dups(cx, &data);
+    let d = detail(&view, &mut cx);
+    let keeper = d.card(d.group.keeper).unwrap().clone();
+    assert!(keeper.offline);
+    assert_eq!(keeper.volume_label.as_deref(), Some("Backup 2014"));
+    assert_eq!(keeper.drive(), "Backup 2014");
+    // The keeper tile says it is offline and what to connect.
+    assert_eq!(
+        label("duplicates-keeper-offline", &mut cx).as_deref(),
+        Some("Offline · connect “Backup 2014”")
+    );
+    // Its member card is marked; the copy on the connected drive is not.
+    let n_of = |f: FileId| d.members().iter().position(|m| m.file == f).unwrap() + 1;
+    let other = d
+        .members()
+        .iter()
+        .find(|m| m.file != d.group.keeper)
+        .unwrap()
+        .file;
+    assert!(!d.card(other).unwrap().offline);
+    assert_eq!(
+        label(
+            &format!("duplicates-offline-{}", n_of(d.group.keeper)),
+            &mut cx
+        )
+        .as_deref(),
+        Some("Offline · “Backup 2014”")
+    );
+    assert!(!present(
+        &format!("duplicates-offline-{}", n_of(other)),
+        &mut cx
+    ));
+    // Without a label the source's name stands in; an online copy says nothing.
+    let mut plain = keeper.clone();
+    plain.volume_label = None;
+    assert_eq!(
+        duplicates::offline_text(&plain, true),
+        format!("Offline · connect “{}”", plain.source)
+    );
+}

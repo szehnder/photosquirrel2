@@ -70,5 +70,5 @@ The Export view's plan summary, the CLI dry run and its JSON output SHALL say ho
 - **THEN** the JSON lists the file with the online copy's path as its source and the keeper's file and source under `instead_of`, the totals count one substituted file and no unavailable one, and the text output says the copy is read because the keeper's source is offline
 
 #### Scenario: Plan summary counts copies read in place of offline keepers
-- **WHEN** the Export view shows a plan with three files read from identical copies and two unavailable files on a labelled drive
+- **WHEN** the Export view shows a plan with three files read from identical copies and unavailable files on a labelled drive
 - **THEN** the summary says three files are read from identical copies because their best copy's drive is offline, and the unavailable tile names the drive to connect by its label

@@ -599,3 +599,51 @@ fn export_plan_shows_each_best_of_part(_cx: &mut TestAppContext) {
     assert_eq!(files, only.files, "then the best of each stack");
     assert!(bytes > 0);
 }
+
+/// The plan summary says what is read from identical copies and which drive to connect (ADR-0140).
+#[gpui_kit::test]
+fn scenario_export_plan_summary_counts_copies_read_in_place_of_offline_keepers(
+    cx: &mut TestAppContext,
+) {
+    let backend = Arc::new(DemoBackend::new(FakeScanService::new(
+        FakeConfig::two_sources(100.0),
+    )));
+    let (shell, mut cx) = demo_app(cx, backend.clone());
+    show(&shell, ViewId::Export, &mut cx);
+    wait(&mut cx, "the plan", |cx| exists("export-plan", cx));
+    let note = label("export-substituted-note", &mut cx).expect("the substituted note");
+    assert!(
+        note.starts_with(
+            "3 files are read from an identical copy because their best copy's drive is offline"
+        ),
+        "{note}"
+    );
+    assert!(note.contains("“Backup 2014”"), "{note}");
+    assert!(note.ends_with("The library copy is the same."), "{note}");
+    let connect = label("export-connect-note", &mut cx).expect("the connect note");
+    assert_eq!(
+        connect,
+        "Connect to export the rest: “Backup 2014” (USB · Backup 2014) (96)"
+    );
+    assert_eq!(
+        label("plan-unavailable", &mut cx).as_deref(),
+        Some("unavailable 96")
+    );
+    // The texts themselves.
+    use ui_workspace::scan_backend::{connect_note, drive_text, substituted_note};
+    assert_eq!(substituted_note(0, &[]), None);
+    assert_eq!(
+        substituted_note(1, &[]).as_deref(),
+        Some(
+            "1 file is read from an identical copy because its best copy's drive is offline. The library copy \
+             is the same."
+        )
+    );
+    assert_eq!(connect_note(&[]), None);
+    assert_eq!(
+        drive_text("drive-b", Some("Backup 2014")),
+        "“Backup 2014” (drive-b)"
+    );
+    assert_eq!(drive_text("drive-b", None), "drive-b");
+    assert_eq!(drive_text("drive-b", Some("drive-b")), "drive-b");
+}

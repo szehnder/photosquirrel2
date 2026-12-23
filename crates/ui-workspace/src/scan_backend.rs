@@ -67,8 +67,14 @@ pub struct PlanPreview {
     pub collisions: u64,
     pub sidecar_files: u64,
     pub unavailable: u64,
-    /// Offline sources holding unavailable keepers, with their counts.
+    /// The drives to connect for the unavailable keepers, each with the files it would make readable: the
+    /// keepers' own (offline) sources and offline sources holding identical copies, by volume label when
+    /// recorded (ADR-0140).
     pub unavailable_sources: Vec<(String, u64)>,
+    /// Planned files read from a byte-identical copy because their keeper's source is offline (ADR-0140).
+    pub substituted: u64,
+    /// "3 files are read from an identical copy because their best copy's drive is offline (…)".
+    pub substituted_note: Option<String>,
     pub already_exported: u64,
     /// Library copies changed by another app since the export: reported, not copied again (ADR-0046).
     pub modified: u64,
@@ -200,6 +206,48 @@ pub struct DrillQuery {
     /// Exactly this folder (direct files), `None` = the whole source.
     pub folder: Option<Option<String>>,
     pub disposition: Disposition,
+}
+
+/// A drive as the app names it: `“Backup 2014” (drive-b)`, or `drive-b` without a label (ADR-0139).
+pub fn drive_text(name: &str, volume_label: Option<&str>) -> String {
+    match volume_label {
+        Some(l) if l != name => format!("“{l}” ({name})"),
+        _ => name.to_owned(),
+    }
+}
+
+/// "3 files are read from an identical copy because their best copy's drive is offline (“Backup 2014” (drive-b)).
+/// The library copy is the same.", or `None` for none (ADR-0140).
+pub fn substituted_note(n: u64, drives: &[String]) -> Option<String> {
+    (n > 0).then(|| {
+        let what = if n == 1 {
+            "1 file is read from an identical copy because its best copy's drive is offline".to_owned()
+        } else {
+            format!(
+                "{n} files are read from an identical copy because their best copy's drive is offline"
+            )
+        };
+        let of = if drives.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", drives.join(", "))
+        };
+        format!("{what}{of}. The library copy is the same.")
+    })
+}
+
+/// "Connect to export the rest: “Backup 2014” (drive-b) (96)", or `None` when nothing is unavailable.
+pub fn connect_note(drives: &[(String, u64)]) -> Option<String> {
+    (!drives.is_empty()).then(|| {
+        format!(
+            "Connect to export the rest: {}",
+            drives
+                .iter()
+                .map(|(d, n)| format!("{d} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 /// "3 exported copies are filed under earlier date rules and stay where they are", or `None` for none.
@@ -751,12 +799,16 @@ impl ScanBackend for CatalogBackend {
             None
         };
         let (plan, input) = scan.exports().plan(library, settings)?;
-        let mut offline: HashMap<String, u64> = HashMap::new();
-        for u in &plan.unavailable {
-            *offline.entry(u.source_name.clone()).or_default() += 1;
-        }
-        let mut unavailable_sources: Vec<(String, u64)> = offline.into_iter().collect();
-        unavailable_sources.sort();
+        let unavailable_sources: Vec<(String, u64)> = plan
+            .drives_to_connect()
+            .iter()
+            .map(|(d, n)| (drive_text(&d.name, d.volume_label.as_deref()), *n))
+            .collect();
+        let substituted_drives: Vec<String> = plan
+            .substituted_by_drive()
+            .iter()
+            .map(|(d, _)| drive_text(&d.name, d.volume_label.as_deref()))
+            .collect();
         let examples = plan
             .files()
             .take(PLAN_ROWS_LIMIT)
@@ -785,6 +837,8 @@ impl ScanBackend for CatalogBackend {
             sidecar_files: plan.totals.sidecars,
             unavailable: plan.totals.unavailable,
             unavailable_sources,
+            substituted: plan.totals.substituted,
+            substituted_note: substituted_note(plan.totals.substituted, &substituted_drives),
             already_exported: plan.totals.already_exported,
             modified: plan.totals.modified,
             free_bytes: plan.free_bytes,
@@ -1790,7 +1844,9 @@ impl ScanBackend for DemoBackend {
             collisions: 214,
             sidecar_files: if settings.sidecars { 12_418 } else { 0 },
             unavailable: 96,
-            unavailable_sources: vec![("USB · Backup 2014".into(), 96)],
+            unavailable_sources: vec![("“Backup 2014” (USB · Backup 2014)".into(), 96)],
+            substituted: 3,
+            substituted_note: substituted_note(3, &["“Backup 2014” (USB · Backup 2014)".to_owned()]),
             already_exported: 3_051,
             modified: 0,
             free_bytes: free,
