@@ -174,6 +174,105 @@ fn sources_list_json_reports_label_and_last_seen() {
     }
 }
 
+/// ADR-0143: `sources summary` answers per source from the catalog, as text and as JSON, also while the drives are
+/// not connected; folders of one drive are not "elsewhere" for each other.
+#[test]
+fn scenario_cli_sources_summary_answers_from_the_catalog() {
+    let data = scanned();
+    let all = json(&ok(data.path(), &["--json", "sources", "summary"]));
+    assert_eq!(all["command"], "sources summary", "{all}");
+    assert!(
+        all["data"]["library"].is_null(),
+        "nothing exported yet: {all}"
+    );
+    let drives = all["data"]["drives"].as_array().unwrap().clone();
+    assert_eq!(drives.len(), 3, "{all}");
+    let n = |v: &Value| v["count"].as_u64().unwrap();
+    let had_uuid = json(&ok(data.path(), &["--json", "sources", "list"]))["data"][0]["volume_uuid"]
+        .is_string();
+    for d in &drives {
+        assert!(n(&d["photos"]) > 0, "{d}");
+        assert_eq!(
+            n(&d["photos"]),
+            n(&d["in_library"])
+                + n(&d["best_copy_in_library"])
+                + n(&d["only_here"])
+                + n(&d["on_other_sources_only"]),
+            "every photo is counted once: {d}"
+        );
+        assert_eq!(n(&d["in_library"]), 0, "{d}");
+        assert!(
+            d["headline"]
+                .as_str()
+                .is_some_and(|h| !h.contains("Safe to wipe")),
+            "{d}"
+        );
+        assert!(d["drive"]["root"].is_string(), "{d}");
+        if had_uuid {
+            // The corpus folders are on one volume: copies in each other are not copies elsewhere.
+            assert_eq!(n(&d["on_other_sources_only"]), 0, "{d}");
+            assert_eq!(d["verdict"]["kind"], "not_safe", "{d}");
+            assert!(
+                d["also_on"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a["same_drive"] == true),
+                "{d}"
+            );
+        }
+    }
+    assert!(
+        drives
+            .iter()
+            .any(|d| !d["also_on"].as_array().unwrap().is_empty()),
+        "the corpus has copies across its folders: {all}"
+    );
+    // Three drives, none of them connected: the same question is answered, and copies on other drives count.
+    let c = rusqlite::Connection::open(data.path().join("catalog.db")).unwrap();
+    c.execute(
+        "UPDATE source SET volume_uuid = 'drive-' || id, status = 'offline'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let all = json(&ok(data.path(), &["--json", "sources", "summary"]));
+    let drives = all["data"]["drives"].as_array().unwrap();
+    assert!(
+        drives.iter().any(|d| n(&d["on_other_sources_only"]) > 0),
+        "{all}"
+    );
+    assert!(
+        drives.iter().all(|d| d["also_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["same_drive"] == false)),
+        "{all}"
+    );
+    for d in drives {
+        assert_eq!(
+            n(&d["photos"]),
+            n(&d["only_here"]) + n(&d["on_other_sources_only"]),
+            "{d}"
+        );
+    }
+    // One source, as text.
+    let one = json(&ok(data.path(), &["--json", "sources", "summary", "2"]));
+    assert_eq!(one["data"]["drives"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["data"]["drives"][0]["drive"]["id"], 2, "{one}");
+    let text = String::from_utf8(ok(data.path(), &["sources", "summary", "2"]).stdout).unwrap();
+    assert!(text.starts_with("source 2 "), "{text}");
+    assert!(text.contains("Only on this drive: "), "{text}");
+    assert!(
+        text.contains("Nothing was read from a drive for this"),
+        "{text}"
+    );
+    assert!(!text.contains("source 1 "), "{text}");
+    let unknown = run(data.path(), &["sources", "summary", "99"]);
+    assert_eq!(unknown.status.code(), Some(1));
+}
+
 #[test]
 fn sources_list_shows_stable_file_ids() {
     let data = tempfile::tempdir().unwrap();

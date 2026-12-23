@@ -1,4 +1,4 @@
-//! `sources add|list|relink|remove`.
+//! `sources add|list|summary|relink|remove`.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -133,6 +133,86 @@ pub fn list(ctx: &Ctx) -> Result<()> {
                 r.root.display(),
                 r.id
             );
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct SummaryRow {
+    #[serde(flatten)]
+    row: ps_service::drive_summary::DriveRow,
+    standing: ps_service::drive_summary::Standing,
+    /// The one-line statement: says "safe to wipe" only when it is.
+    headline: String,
+    breakdown: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    /// The library the "in the library" figures are about; `null` before any export.
+    library: Option<PathBuf>,
+    library_reachable: bool,
+    drives: Vec<SummaryRow>,
+}
+
+/// `sources summary [SOURCE]`: what on each source exists nowhere else, what is also on which other sources and
+/// in the library, and whether it is safe to wipe (ADR-0143). From the catalog: no source is read.
+pub fn summary(ctx: &Ctx, source: Option<i64>) -> Result<()> {
+    let svc = ctx.reader()?;
+    // Fresh online marks (an observer does not store them).
+    let online: std::collections::HashMap<SourceId, bool> = svc
+        .refresh_sources()?
+        .iter()
+        .map(|s| (s.id, s.status == SourceStatus::Online))
+        .collect();
+    let mut report = svc.exports().drive_summary(None)?;
+    for d in &mut report.drives {
+        if let Some(o) = online.get(&d.drive.id) {
+            d.drive.online = *o;
+        }
+    }
+    if let Some(id) = source
+        && report.row(SourceId(id)).is_none()
+    {
+        bail!("unknown source {id}");
+    }
+    let drives = report
+        .drives
+        .iter()
+        .filter(|d| source.is_none_or(|id| d.drive.id == SourceId(id)))
+        .map(|d| SummaryRow {
+            row: d.clone(),
+            standing: d.standing(),
+            headline: report.headline(d),
+            breakdown: report.breakdown(d),
+        })
+        .collect();
+    let out = Summary {
+        library: report.library.clone(),
+        library_reachable: report.library_reachable,
+        drives,
+    };
+    emit(ctx.json, "sources summary", &out, |o| {
+        if o.drives.is_empty() {
+            println!("no sources yet: photosquirrel-cli sources add <folder>");
+            return;
+        }
+        for (i, d) in o.drives.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            let r = &d.row.drive;
+            println!(
+                "source {} {} ({}, {})",
+                r.id,
+                r.display_name(),
+                r.root.display(),
+                if r.online { "online" } else { "offline" }
+            );
+            println!("  {}", d.headline);
+            for line in &d.breakdown {
+                println!("  - {line}");
+            }
         }
     })
 }

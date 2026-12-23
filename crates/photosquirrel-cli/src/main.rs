@@ -144,6 +144,12 @@ enum SourcesCommand {
     Add { path: PathBuf },
     /// List sources with their status and file counts.
     List,
+    /// What on each source exists nowhere else, what is also on which other sources or in the library, and
+    /// whether the source is safe to wipe. From the catalog: no source is read.
+    Summary {
+        /// Only this source (see `sources list`; default every source).
+        source: Option<i64>,
+    },
     /// Point a source at a new location (same files, e.g. a remounted drive).
     Relink { id: i64, path: PathBuf },
     /// Remove a source's catalog records (files on disk are never touched). Needs `--yes` when not interactive.
@@ -609,6 +615,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Sources { command } => match command {
             SourcesCommand::Add { path } => cmd::sources::add(&ctx, &path),
             SourcesCommand::List => cmd::sources::list(&ctx),
+            SourcesCommand::Summary { source } => cmd::sources::summary(&ctx, source),
             SourcesCommand::Relink { id, path } => cmd::sources::relink(&ctx, id, &path),
             SourcesCommand::Remove { id, yes } => cmd::sources::remove(&ctx, id, yes),
         },
