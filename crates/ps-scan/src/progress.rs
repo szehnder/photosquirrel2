@@ -84,6 +84,7 @@ struct Diff {
     posters: AtomicU64,
     posters_made: AtomicU64,
     posters_failed: AtomicU64,
+    unread: AtomicU64,
 }
 
 impl Diff {
@@ -113,6 +114,7 @@ impl Diff {
             posters: self.posters.load(Ordering::Relaxed),
             posters_made: self.posters_made.load(Ordering::Relaxed),
             posters_failed: self.posters_failed.load(Ordering::Relaxed),
+            unread: self.unread.load(Ordering::Relaxed),
         }
     }
 
@@ -136,6 +138,7 @@ impl Diff {
         self.outdated_previews
             .store(d.outdated_previews, Ordering::Relaxed);
         self.posters.store(d.posters, Ordering::Relaxed);
+        self.unread.store(d.unread, Ordering::Relaxed);
         // `refreshed`, `redecoded`, `frame_reread`, `colour_checked`, `recoloured`, `posters_made` and
         // `posters_failed` count during the run (Progress::refreshed, Progress::redecoded, Progress::frame_reread,
         // Progress::colour_checked, Progress::poster), after the diff.

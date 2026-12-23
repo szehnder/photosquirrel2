@@ -269,10 +269,51 @@ pub(crate) fn needs_full_analysis(r: &ps_catalog::FileRecord) -> bool {
     !is_video(r) && (r.width.is_none() || r.stat.size > ps_model::limits::ANALYSIS_BUFFER_MAX_BYTES)
 }
 
+/// What a walk could not read ([`crate::walk::WalkOutput::unread`]): catalog rows at or under these paths are not
+/// compared, because the walk does not know whether their files are there.
+#[derive(Debug, Default)]
+pub struct Unread {
+    all: bool,
+    paths: std::collections::HashSet<RelPath>,
+}
+
+impl Unread {
+    /// `all`: the listing of the source root was cut short.
+    pub fn new(all: bool, paths: impl IntoIterator<Item = RelPath>) -> Unread {
+        Unread {
+            all,
+            paths: paths.into_iter().collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.paths.is_empty()
+    }
+
+    /// `path` is one of the unread paths or lies under one.
+    pub fn covers(&self, path: &RelPath) -> bool {
+        if self.all {
+            return true;
+        }
+        if self.paths.is_empty() {
+            return false;
+        }
+        let mut at = Some(path.clone());
+        while let Some(p) = at {
+            if self.paths.contains(&p) {
+                return true;
+            }
+            at = p.parent();
+        }
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn diff(
     source: SourceId,
     entries: Vec<WalkEntry>,
+    unread: &Unread,
     readers: &Readers,
     classifier: &ClassifierSettings,
     classifier_hash: u64,
@@ -316,6 +357,15 @@ pub fn diff(
                     .filter(|(size, mtime, _)| *size == r.stat.size && *mtime == r.stat.mtime_ns)
                     .map(|(_, _, q)| q.clone());
                 let in_quarantine = quarantine_path.is_some();
+                // Under a folder the walk could not read: not known to be gone. The row stays as it is (present,
+                // its stage, its group), and is no origin of a move.
+                if !in_quarantine && r.missing_since_ms.is_none() && unread.covers(&r.key.path) {
+                    out.counts.unread += 1;
+                    out.present += 1;
+                    *out.stages.get_mut(r.stage) += 1;
+                    pi += 1;
+                    continue;
+                }
                 if let Some(q) = quarantine_path {
                     out.counts.quarantined += 1;
                     // Still a grouping input (ADR-0034): its frame identity is read where it is (ADR-0105).

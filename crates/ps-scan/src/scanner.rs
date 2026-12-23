@@ -1053,6 +1053,7 @@ impl Scanner {
                 lost: AtomicBool::new(false),
                 symlinks_skipped: AtomicU64::new(0),
                 walk_errors: AtomicU64::new(0),
+                unread: Mutex::new(Vec::new()),
                 hidden_dirs_skipped: AtomicU64::new(0),
             });
         }
@@ -1083,6 +1084,7 @@ impl Scanner {
             fill_failed: AtomicU64::new(0),
             skipped_offline: AtomicU64::new(0),
             posters,
+            problems: Mutex::new(Vec::new()),
         });
         let thread = std::thread::Builder::new()
             .name(format!("ps-scan-run-{run}"))

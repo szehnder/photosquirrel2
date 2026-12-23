@@ -22,6 +22,16 @@ pub struct SourceSummary {
     /// Hidden folders not walked because `scanning.include_hidden` is off (ADR-0052).
     #[serde(default)]
     pub hidden_dirs_skipped: u64,
+    /// The folders the walk could not list and the entries it could not stat (relative paths, the first
+    /// [`SourceSummary::UNREAD_NAMED`]; `walk_errors` is their total). The catalogued files at or under them were
+    /// left as they are (`diff.unread`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<String>,
+}
+
+impl SourceSummary {
+    /// How many unread paths a summary names.
+    pub const UNREAD_NAMED: usize = 50;
 }
 
 /// What a run did. Stored in `scan_run.stats`.
@@ -59,6 +69,10 @@ pub struct RunSummary {
     /// A Fill in previews job's outcome (ADR-0109); absent for scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<ps_model::FillSummary>,
+    /// Failures that left sources incomplete without their being offline: a comparison with the catalog that
+    /// failed, a catalog write that was refused, a flush that failed. One line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 impl RunSummary {

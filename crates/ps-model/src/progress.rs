@@ -200,6 +200,10 @@ pub struct DiffCounts {
     pub posters_made: u64,
     #[serde(default)]
     pub posters_failed: u64,
+    /// Catalogued files at or under a folder (or entry) the walk could not read: left as they are, neither missing
+    /// nor compared (counted in none of the other fields).
+    #[serde(default)]
+    pub unread: u64,
 }
 
 impl DiffCounts {
@@ -228,6 +232,7 @@ impl DiffCounts {
         self.posters += o.posters;
         self.posters_made += o.posters_made;
         self.posters_failed += o.posters_failed;
+        self.unread += o.unread;
     }
 
     /// Unchanged files that still keep a class decided before facts were stored, after this run.

@@ -72,6 +72,8 @@ pub(crate) struct RunSource {
     pub symlinks_skipped: AtomicU64,
     pub walk_errors: AtomicU64,
     pub hidden_dirs_skipped: AtomicU64,
+    /// The first unread paths of the walk ([`SourceSummary::unread`]).
+    pub unread: Mutex<Vec<String>>,
 }
 
 /// Everything the threads of one run share.
@@ -106,12 +108,47 @@ pub(crate) struct RunCtx {
     pub skipped_offline: AtomicU64,
     /// The poster lane's slots (ADR-0114): poster-frame tool calls in flight.
     pub posters: crate::poster::PosterSlots,
+    /// Failures that left sources incomplete ([`RunSummary::problems`]).
+    pub problems: Mutex<Vec<String>>,
 }
 
 impl RunCtx {
     fn submit(&self, cmd: Command) {
         if let Err(e) = self.catalog.writer().submit(cmd) {
-            log::error!("scan run {}: catalog writer: {e}", self.run);
+            // The writer is shared: nothing of this run is known to be stored from here on.
+            self.problem(None, format!("the catalog refused a write: {e}"));
+        }
+    }
+
+    /// Record a failure that leaves source `idx` (every source of the run when `None`) incomplete: the run can be
+    /// resumed and reads as unfinished, instead of the failure being a log line only. The same text is kept once.
+    fn problem(&self, idx: Option<usize>, text: String) {
+        log::error!("scan run {}: {text}", self.run);
+        match idx {
+            Some(i) => self.progress.set_incomplete(i),
+            None => (0..self.sources.len()).for_each(|i| self.progress.set_incomplete(i)),
+        }
+        let mut problems = self.problems.lock();
+        if !problems.contains(&text) && problems.len() < 20 {
+            problems.push(text);
+        }
+    }
+
+    /// Flush the catalog writer; a failure is a [`RunCtx::problem`] of every source.
+    fn flush(&self, what: &str) -> bool {
+        let result = self.catalog.writer().flush().map_err(|e| e.to_string());
+        // The test hook reports a failure after the real flush, so the catalog stays in a known state.
+        let result = if self.opts.faults.flush_fails() {
+            Err("injected flush failure".to_owned())
+        } else {
+            result
+        };
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.problem(None, format!("{what} failed: {e}"));
+                false
+            }
         }
     }
 
@@ -353,9 +390,7 @@ fn fill_work(ctx: &RunCtx, scope: &ps_model::FillScope) -> Vec<Option<DiffOutput
 fn finish(ctx: &Arc<RunCtx>, started: Instant) -> RunSummary {
     // 3. Flush and record the outcome.
     ctx.progress.set_phase(ScanPhase::Finishing);
-    if let Err(e) = ctx.catalog.writer().flush() {
-        log::error!("scan run {}: flush: {e}", ctx.run);
-    }
+    ctx.flush("writing the scan's results to the catalog");
     let status = if ctx.ctl.is_cancelled() {
         RunStatus::Cancelled
     } else {
@@ -413,8 +448,11 @@ fn finish(ctx: &Arc<RunCtx>, started: Instant) -> RunSummary {
         status,
         stats: Some(summary.to_json()),
     });
-    if let Err(e) = ctx.catalog.writer().flush() {
-        log::error!("scan run {}: final flush: {e}", ctx.run);
+    if !ctx.flush("storing the scan's summary") {
+        // The stored summary may be missing or stale: what is returned and shown says so.
+        summary.problems = ctx.problems.lock().clone();
+        summary.incomplete_sources = ctx.sources.iter().map(|s| s.id).collect();
+        summary.sources.iter_mut().for_each(|s| s.incomplete = true);
     }
     ctx.progress.set_status(status);
     ctx.progress.set_phase(ScanPhase::Done);
@@ -428,7 +466,15 @@ fn record_measures(ctx: &RunCtx) {
     for s in ctx
         .sources
         .iter()
-        .filter(|s| s.measure && !s.offline && !s.lost.load(Ordering::Acquire))
+        .enumerate()
+        // An incomplete source (offline, lost, or a failed comparison or write) records nothing.
+        .filter(|(i, s)| {
+            s.measure
+                && !s.offline
+                && !s.lost.load(Ordering::Acquire)
+                && !ctx.progress.is_incomplete(*i)
+        })
+        .map(|(_, s)| s)
     {
         let rows = match ctx.catalog.read().source_measure_rows(
             s.id,
@@ -477,6 +523,7 @@ fn summarize(ctx: &RunCtx, status: RunStatus, elapsed: Duration) -> RunSummary {
             symlinks_skipped: s.symlinks_skipped.load(Ordering::Relaxed),
             walk_errors: s.walk_errors.load(Ordering::Relaxed),
             hidden_dirs_skipped: s.hidden_dirs_skipped.load(Ordering::Relaxed),
+            unread: s.unread.lock().clone(),
         })
         .collect();
     RunSummary {
@@ -500,6 +547,7 @@ fn summarize(ctx: &RunCtx, status: RunStatus, elapsed: Duration) -> RunSummary {
         undecoded: undecoded(ctx),
         damaged: damaged(ctx),
         fill: None,
+        problems: ctx.problems.lock().clone(),
     }
 }
 
@@ -568,7 +616,7 @@ fn walk_and_diff(ctx: &RunCtx, idx: usize) -> Option<DiffOutput> {
     let options = WalkOptions {
         include_hidden: ctx.opts.include_hidden,
     };
-    let w = match walk(&ctx.opts.fs, &s.root, options, &ctx.ctl, |d| {
+    let mut w = match walk(&ctx.opts.fs, &s.root, options, &ctx.ctl, |d| {
         ctx.progress.set_dir(idx, 0, Some(d.to_owned()));
     }) {
         Ok(w) => w,
@@ -593,6 +641,21 @@ fn walk_and_diff(ctx: &RunCtx, idx: usize) -> Option<DiffOutput> {
             w.hidden_dirs_skipped
         );
     }
+    *s.unread.lock() = w
+        .unread
+        .iter()
+        .map(|p| p.display().into_owned())
+        .chain(w.unread_root.then(|| ".".to_owned()))
+        .take(SourceSummary::UNREAD_NAMED)
+        .collect();
+    let unread = crate::diff::Unread::new(w.unread_root, std::mem::take(&mut w.unread));
+    if !unread.is_empty() {
+        log::warn!(
+            "source {}: {} folders or entries could not be read; the catalogued files under them are left as they are",
+            s.id,
+            w.errors.len()
+        );
+    }
     for (path, err) in &w.errors {
         if let Some(p) = RelPath::from_bytes(path.as_bytes().to_vec()) {
             ctx.progress.error(RecentError {
@@ -603,21 +666,36 @@ fn walk_and_diff(ctx: &RunCtx, idx: usize) -> Option<DiffOutput> {
             });
         }
     }
-    let mut d = match diff(
-        s.id,
-        w.entries,
-        ctx.catalog.read(),
-        &ctx.opts.classifier,
-        ctx.classifier_hash,
-        ctx.refresh_analysis,
-        &ctx.opts.decoders,
-        &ctx.opts.generations,
-        ctx.opts.poster_tool.is_some(),
-        &|id| ctx.posters.claim(id),
-    ) {
+    let diffed = if ctx.opts.faults.diff_fails() {
+        Err("injected comparison failure".to_owned())
+    } else {
+        diff(
+            s.id,
+            w.entries,
+            &unread,
+            ctx.catalog.read(),
+            &ctx.opts.classifier,
+            ctx.classifier_hash,
+            ctx.refresh_analysis,
+            &ctx.opts.decoders,
+            &ctx.opts.generations,
+            ctx.opts.poster_tool.is_some(),
+            &|id| ctx.posters.claim(id),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let mut d = match diffed {
         Ok(d) => d,
         Err(e) => {
-            log::error!("scan run {}: diff of source {}: {e}", ctx.run, s.id);
+            // Nothing of the source was compared: nothing is marked missing, and the run is not complete.
+            ctx.problem(
+                Some(idx),
+                format!(
+                    "comparing source {} ({}) with the catalog failed: {e}",
+                    s.id,
+                    s.root.display()
+                ),
+            );
             return None;
         }
     };

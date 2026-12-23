@@ -26,6 +26,52 @@ pub const SCAN_START_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// `PATH`).
 pub type PosterToolFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+/// Test hook: failures a run cannot be made to have otherwise. Shared by every clone of the options.
+#[derive(Clone, Debug, Default)]
+pub struct Faults(Arc<parking_lot::Mutex<FaultState>>);
+
+#[derive(Debug, Default)]
+struct FaultState {
+    diffs: u32,
+    flushes_skipped: u32,
+    flushes: u32,
+}
+
+impl Faults {
+    /// The next `n` comparisons of a source with the catalog fail.
+    pub fn fail_diffs(&self, n: u32) {
+        self.0.lock().diffs = n;
+    }
+
+    /// After `skip` flushes of a run's results, the next `n` are reported as failed (a run flushes twice at its
+    /// end: before and after it stores its summary).
+    pub fn fail_flushes(&self, skip: u32, n: u32) {
+        let mut s = self.0.lock();
+        s.flushes_skipped = skip;
+        s.flushes = n;
+    }
+
+    pub(crate) fn diff_fails(&self) -> bool {
+        let mut s = self.0.lock();
+        let fails = s.diffs > 0;
+        s.diffs = s.diffs.saturating_sub(1);
+        fails
+    }
+
+    pub(crate) fn flush_fails(&self) -> bool {
+        let mut s = self.0.lock();
+        if s.flushes == 0 {
+            return false;
+        }
+        if s.flushes_skipped > 0 {
+            s.flushes_skipped -= 1;
+            return false;
+        }
+        s.flushes -= 1;
+        true
+    }
+}
+
 /// How the engine scans.
 #[derive(Clone)]
 pub struct ScanOptions {
@@ -61,6 +107,8 @@ pub struct ScanOptions {
     pub device_class: Option<DeviceClassFn>,
     /// Test and benchmark hook: every reader sleeps this long before each file, simulating a slow device.
     pub read_delay: Option<Duration>,
+    /// Test hook: make a comparison or a flush of the run fail.
+    pub faults: Faults,
     /// Test and benchmark hook: every read chunk (at most 1 MB) takes at least this long (slow device).
     pub chunk_delay: Option<Duration>,
     /// The read-only file layer (instrumented in tests).
@@ -108,6 +156,7 @@ impl Default for ScanOptions {
             lane_window: WINDOW,
             device_class: None,
             read_delay: None,
+            faults: Faults::default(),
             chunk_delay: None,
             fs: SourceFs::new(),
             recover_interrupted: true,
