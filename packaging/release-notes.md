@@ -70,6 +70,10 @@ to their resized or re-exported JPEG copies.
   files are read this way and which drives to connect for the rest, by their label. A lesser (resized or re-saved)
   copy is never exported instead, pairs stay whole, and videos over 256 MB still wait for their own drive. The
   Duplicates view now marks copies that are on a drive that is not connected.
+- **Several folders of one drive no longer compete.** Folders added separately from the same drive are now read
+  by one set of readers, one folder after the other, instead of one set each; on a hard disk the sets made each
+  other seek. The second folder's row shows no readers until the first is done. Folders on different drives are
+  still read at the same time.
 
 ### What's new in 0.6.1
 
