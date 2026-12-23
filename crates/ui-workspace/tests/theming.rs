@@ -37,7 +37,7 @@ fn scenario_theming_switch_to_light_live(cx: &mut TestAppContext) {
     wait_loaded(&shell, &mut cx);
     let frames_before = cx.update(|_, cx| shell.read(cx).frames_drawn());
     // Select the light theme in the settings window's Appearance section.
-    cx.simulate_keystrokes("ctrl-,");
+    cx.simulate_keystrokes("secondary-,");
     let settings = cx.update(|_, cx| shell.read(cx).settings_window().cloned().unwrap());
     cx.update(|_, cx| {
         settings.update(cx, |s, cx| {
@@ -126,10 +126,14 @@ fn scenario_theming_metadata_uses_mono_font(cx: &mut TestAppContext) {
     assert_eq!(style, ValueStyle::Mono);
     assert_eq!(style.font_family(), "JetBrains Mono");
     // The family resolves to the bundled font (real text system, bundled bytes only).
-    let text_system = gpui_kit::platform::current_platform(true).text_system();
-    text_system.add_fonts(ui_theme::fonts::font_data()).unwrap();
-    let id = text_system
-        .font_id(&gpui_kit::font(style.font_family()))
-        .unwrap();
-    assert!(text_system.font_metrics(id).units_per_em > 0);
+    // Not on macOS: its platform can only be created on the main thread, and tests run on others.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let text_system = gpui_kit::platform::current_platform(true).text_system();
+        text_system.add_fonts(ui_theme::fonts::font_data()).unwrap();
+        let id = text_system
+            .font_id(&gpui_kit::font(style.font_family()))
+            .unwrap();
+        assert!(text_system.font_metrics(id).units_per_em > 0);
+    }
 }

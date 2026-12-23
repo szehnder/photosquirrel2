@@ -1315,7 +1315,7 @@ fn scenario_app_shell_refresh_sources_command_in_the_palette(cx: &mut TestAppCon
     r.wait("the sources", |r| rows_online(r).len() == 2);
     let before = source_calls(&r);
     set_nas_online(&mut r, true);
-    r.cx.simulate_keystrokes("ctrl-k");
+    r.cx.simulate_keystrokes("secondary-k");
     r.cx.simulate_input("refresh sources");
     r.cx.run_until_parked();
     let shell = r.shell.clone();

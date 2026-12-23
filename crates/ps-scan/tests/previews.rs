@@ -468,13 +468,21 @@ mod posters {
             let log = dir.path().join("calls.log");
             let path = dir.path().join("fake-ffmpeg");
             let script = format!(
-                "#!/bin/sh\nss=; src=\nwhile [ $# -gt 0 ]; do case \"$1\" in -ss) ss=$2;; -i) src=$2;; esac; \
+                "#!/bin/sh\n[ \"$1\" = --warm-up ] && exit 0\nss=; src=\nwhile [ $# -gt 0 ]; do case \"$1\" in -ss) ss=$2;; -i) src=$2;; esac; \
                  shift; done\necho \"$src\" >> '{}'\n{}\n",
                 log.display(),
                 body.replace("FRAME", &frame.display().to_string())
             );
             ps_fixtures::scratch::write(&path, script).expect("tool");
             ps_fixtures::scratch::set_mode(&path, 0o755).expect("chmod");
+            // The first start of a new executable can take longer than a test's short timeout (macOS checks a
+            // new file when it is first run), and a call killed before its log line would not be counted: start
+            // the script once, before the calls that are counted.
+            let warm = std::process::Command::new(&path)
+                .arg("--warm-up")
+                .status()
+                .expect("the fake tool starts");
+            assert!(warm.success(), "{warm}");
             Tool {
                 _dir: dir,
                 path,

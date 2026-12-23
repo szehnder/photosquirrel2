@@ -15,7 +15,7 @@ use ui_workspace::settings::AppSettings;
 fn scenario_settings_search_filters_settings(cx: &mut TestAppContext) {
     init_app(cx, Arc::new(FakeBackend::default()), None);
     let (shell, mut cx) = open(cx);
-    cx.simulate_keystrokes("ctrl-,");
+    cx.simulate_keystrokes("secondary-,");
     assert!(exists("settings-window", &mut cx));
     for section in ["general", "appearance", "scanning", "ai", "export"] {
         assert!(
@@ -52,7 +52,7 @@ fn scenario_settings_invalid_value_rejected(cx: &mut TestAppContext) {
     wait_until(&mut cx, "the baseline write", |_| path.exists());
     let before = std::fs::read_to_string(&path).unwrap();
 
-    cx.simulate_keystrokes("ctrl-,");
+    cx.simulate_keystrokes("secondary-,");
     let settings = cx.update(|_, cx| shell.read(cx).settings_window().cloned().unwrap());
     cx.update(|_, cx| {
         settings.update(cx, |s, cx| {

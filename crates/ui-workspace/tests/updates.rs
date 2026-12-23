@@ -406,7 +406,7 @@ fn scenario_settings_beta_needs_confirmation(cx: &mut TestAppContext) {
         cx.update(|_, cx| AppSettings::get(cx).updates.channel)
     };
     assert_eq!(channel(&mut cx), ps_model::settings::UpdateChannel::Stable);
-    cx.simulate_keystrokes("ctrl-,");
+    cx.simulate_keystrokes("secondary-,");
     assert!(exists("settings-window", &mut cx));
     assert!(exists("setting-choice-updates.channel-1", &mut cx));
     // Beta: the question appears, naming the risks, and nothing is saved yet.

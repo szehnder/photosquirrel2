@@ -2014,7 +2014,7 @@ fn exclude_and_include_are_in_the_palette(cx: &mut TestAppContext) {
     });
     assert!(titles.contains(&"Exclude Group (Keep None)"));
     assert!(titles.contains(&"Include Group Again"));
-    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("keep none");
     cx.run_until_parked();
     let rows = cx.update(|_, cx| shell.read(cx).palette().unwrap().read(cx).rows().to_vec());

@@ -1121,7 +1121,13 @@ fn scenario_cli_summary_explains_heic_without_a_decoder() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(text[at..].contains("(they are still catalogued, de-duplicated and exported)"));
     assert!(text.contains("How to enable HEIC previews:"), "{text}");
-    assert!(text.contains("restart PhotoSquirrel"), "{text}");
+    // The steps are the platform's: macOS decodes HEIC itself, so there the only step is to stop overriding it.
+    let step = if cfg!(target_os = "macos") {
+        "Unset PHOTOSQUIRREL_HEIF_DECODER"
+    } else {
+        "restart PhotoSquirrel"
+    };
+    assert!(text.contains(step), "{text}");
     // JSON: the summary line carries the same count, reason and steps (a rescan keeps them waiting).
     let out = scan(true);
     let summary: Value = out
