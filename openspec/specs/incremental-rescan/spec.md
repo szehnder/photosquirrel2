@@ -262,3 +262,10 @@ A run SHALL make at most two poster-frame tool calls at once, one on a rotationa
 #### Scenario: Tool calls are limited during analysis too
 - **WHEN** a first scan analyses 6 new videos with 6 CPU workers on a solid-state source, and again on a network source
 - **THEN** at most 2 tool calls run at once on the solid-state source and 1 on the network source
+
+### Requirement: A scan never files another drive under a source
+A scan started while another volume is at a source's root SHALL leave that source's catalogued files as they are: none marked missing, none added, no group or keeper changed. The run SHALL report the source as not scanned.
+
+#### Scenario: Rescan with another drive at the path marks nothing missing
+- **WHEN** a scanned source's root holds other files on a volume with another identifier and a scan of it is started
+- **THEN** the run completes with that source incomplete, every catalogued file of it is still present, and no file of the other drive is catalogued
