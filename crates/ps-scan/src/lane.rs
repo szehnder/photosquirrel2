@@ -190,8 +190,46 @@ pub fn simulate(
         .collect()
 }
 
+/// Group sources into I/O lanes by volume identity (ADR-0147): sources with the same identity share a lane, in
+/// source order; a source without an identity (`None`) has a lane of its own. Returns the indices into
+/// `volumes` per lane, lanes in the order of their first source.
+pub fn lane_groups(volumes: &[Option<&str>]) -> Vec<Vec<usize>> {
+    let mut lanes: Vec<Vec<usize>> = Vec::new();
+    let mut by_volume: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (idx, v) in volumes.iter().enumerate() {
+        match v {
+            Some(v) => match by_volume.get(v) {
+                Some(&lane) => lanes[lane].push(idx),
+                None => {
+                    by_volume.insert(v, lanes.len());
+                    lanes.push(vec![idx]);
+                }
+            },
+            None => lanes.push(vec![idx]),
+        }
+    }
+    lanes
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lane_groups_by_volume_identity() {
+        use super::lane_groups;
+        assert!(lane_groups(&[]).is_empty());
+        // Two folders of volume A around a network share (no identity) and a folder of volume B.
+        assert_eq!(
+            lane_groups(&[Some("A"), None, Some("B"), Some("A"), None]),
+            vec![vec![0, 3], vec![1], vec![2], vec![4]]
+        );
+        // Without identities every source has its own lane, as before ADR-0147.
+        assert_eq!(lane_groups(&[None, None]), vec![vec![0], vec![1]]);
+        assert_eq!(
+            lane_groups(&[Some("A"), Some("A"), Some("A")]),
+            vec![vec![0, 1, 2]]
+        );
+    }
+
     use super::*;
 
     struct Flat;

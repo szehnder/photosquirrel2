@@ -1044,10 +1044,16 @@ impl Scanner {
                     at_ms: crate::pipeline::now_ms(),
                 })?;
             }
+            // The volume the source's files are read from (ADR-0147): sources of one volume share an I/O lane.
+            let lane_volume = match &opts.lane_volume {
+                Some(f) => f(&root),
+                None => volume.uuid.clone().or_else(|| r.volume_uuid.clone()),
+            };
             sources.push(RunSource {
                 id: r.id,
                 root,
                 device,
+                volume: lane_volume,
                 offline: !online,
                 measure: source::measure_pending(r.fingerprint.as_deref()),
                 lost: AtomicBool::new(false),

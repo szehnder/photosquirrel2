@@ -2,7 +2,7 @@
 //!
 //! ```text
 //!  per source:  walk thread ──diff──▶ catalog (discovered rows, missing marks)
-//!  per source:  lane dispatcher ──bounded(2×16)──▶ 1..16 reader threads
+//!  per volume:  lane dispatcher ──bounded(2×16)──▶ 1..16 reader threads (its sources one after the other)
 //!                 readers: open (read-only) → 256 KB probe → classify → `probed` / `skipped`
 //!                          candidates: byte permit → rest of the file into the same buffer
 //!  shared:      ──bounded(2×cpu)──▶ rayon pool (cores − 1): identity, metadata, analysis decode,
@@ -36,7 +36,7 @@ use ps_model::{
 use crate::control::{Busy, Cancelled, Control, ControlState};
 use crate::diff::{DiffOutput, Todo, diff};
 use crate::fs::SourceFile;
-use crate::lane::{LaneController, MAX_READERS, Window, p90};
+use crate::lane::{LaneController, MAX_READERS, Window, lane_groups, p90};
 use crate::memory::{BufferPermit, ByteBudget};
 use crate::options::ScanOptions;
 use crate::progress::Progress;
@@ -63,6 +63,9 @@ pub(crate) struct RunSource {
     pub id: SourceId,
     pub root: PathBuf,
     pub device: DeviceClass,
+    /// The identity of the volume the source is on, when it has one (ADR-0147): sources with the same identity
+    /// share one I/O lane; a source without one has a lane of its own.
+    pub volume: Option<String>,
     /// Offline before the run started.
     pub offline: bool,
     /// No fingerprint recorded yet: a completed scan records the total size and fingerprint (ADR-0121).
@@ -885,19 +888,31 @@ fn run_pipeline(ctx: &Arc<RunCtx>, diffs: Vec<Option<DiffOutput>>) {
                 }
             });
 
-        // One lane per source. Each holds a sender of `lanes_done` until it returns (or unwinds): the channel is
+        // One lane per volume (ADR-0147): the sources of one volume are read by the same readers, one source after
+        // the other. Each lane holds a sender of `lanes_done` until it returns (or unwinds): the channel is
         // disconnected the moment the last lane ends.
         let (lanes_done_tx, lanes_done) = bounded::<()>(0);
-        let lanes: Vec<_> = todos
+        // Only sources with something to read take part.
+        let with_work: Vec<usize> = (0..todos.len()).filter(|i| !todos[*i].is_empty()).collect();
+        let volumes: Vec<Option<&str>> = with_work
+            .iter()
+            .map(|i| ctx.sources[*i].volume.as_deref())
+            .collect();
+        let mut todos: Vec<Option<Vec<Todo>>> = todos.into_iter().map(Some).collect();
+        let lanes: Vec<_> = lane_groups(&volumes)
             .into_iter()
-            .enumerate()
-            .filter(|(_, t)| !t.is_empty())
-            .map(|(idx, todo)| {
+            .map(|group| {
+                let lane = with_work[group[0]];
+                let work: Vec<(usize, Vec<Todo>)> = group
+                    .into_iter()
+                    .map(|g| with_work[g])
+                    .map(|idx| (idx, todos[idx].take().unwrap_or_default()))
+                    .collect();
                 let (ctx, tx, done) = (ctx.clone(), cpu_tx.clone(), lanes_done_tx.clone());
                 std::thread::Builder::new()
-                    .name(format!("ps-scan-lane-{idx}"))
+                    .name(format!("ps-scan-lane-{lane}"))
                     .spawn_scoped(sc, move || {
-                        run_lane(&ctx, idx, todo, tx);
+                        run_lane(&ctx, lane, work, tx);
                         drop(done);
                     })
             })
@@ -933,27 +948,53 @@ struct LaneShared {
     dispatch_done: AtomicBool,
     /// (bytes, chunk latencies) of the current window.
     window: Mutex<(u64, Vec<Duration>)>,
+    /// The source the lane is reading (an index into the run's sources): the one its reader count is reported on.
+    current: Mutex<usize>,
 }
 
-fn run_lane(ctx: &Arc<RunCtx>, idx: usize, todo: Vec<Todo>, cpu_tx: Sender<CpuJob>) {
-    let s = &ctx.sources[idx];
+impl LaneShared {
+    /// A reader took a file of source `idx`: when it is the first of the lane's next source, the lane's reader
+    /// count moves there. A lane's sources are read in ascending index order, so the count only moves forward
+    /// (a reader still finishing a file of the source before does not take it back).
+    fn read_on(&self, ctx: &RunCtx, idx: usize) {
+        let mut current = self.current.lock();
+        if idx > *current {
+            let n = ctx.progress.readers(*current);
+            ctx.progress.set_readers(*current, 0);
+            *current = idx;
+            ctx.progress.set_readers(idx, n);
+        }
+    }
+}
+
+/// Read the files of one volume's sources (`work`: source index and its files, in source order), one source after
+/// the other, each in directory order, with one adaptive pool of readers (ADR-0009, ADR-0147). `lane` names the
+/// threads: the index of its first source. The lane's reader count is reported on the source being read.
+fn run_lane(ctx: &Arc<RunCtx>, lane: usize, work: Vec<(usize, Vec<Todo>)>, cpu_tx: Sender<CpuJob>) {
     let max = ctx.opts.max_readers.clamp(1, MAX_READERS);
-    let mut controller = LaneController::new(s.device.initial_readers().min(max));
+    // The sources of a volume are on one device; should their recorded classes differ, the most cautious start.
+    let initial = work
+        .iter()
+        .map(|(idx, _)| ctx.sources[*idx].device.initial_readers())
+        .min()
+        .unwrap_or(1);
+    let mut controller = LaneController::new(initial.min(max));
     let shared = Arc::new(LaneShared {
         target: AtomicUsize::new(controller.readers()),
         dispatch_done: AtomicBool::new(false),
         window: Mutex::new((0, Vec::new())),
+        current: Mutex::new(lane),
     });
-    ctx.progress.set_readers(idx, controller.readers());
-    let (tx, rx) = bounded::<Todo>(2 * MAX_READERS);
+    ctx.progress.set_readers(lane, controller.readers());
+    let (tx, rx) = bounded::<(usize, Todo)>(2 * MAX_READERS);
     std::thread::scope(|sc| {
         let mut readers = Vec::new();
         let spawn = |i: usize, readers: &mut Vec<_>| {
             let (ctx, shared, rx, cpu_tx) =
                 (ctx.clone(), shared.clone(), rx.clone(), cpu_tx.clone());
             if let Ok(h) = std::thread::Builder::new()
-                .name(format!("ps-scan-read-{idx}-{i}"))
-                .spawn_scoped(sc, move || reader_loop(&ctx, idx, i, &shared, &rx, &cpu_tx))
+                .name(format!("ps-scan-read-{lane}-{i}"))
+                .spawn_scoped(sc, move || reader_loop(&ctx, i, &shared, &rx, &cpu_tx))
             {
                 readers.push(h);
             }
@@ -978,23 +1019,30 @@ fn run_lane(ctx: &Arc<RunCtx>, idx: usize, todo: Vec<Todo>, cpu_tx: Sender<CpuJo
             };
             let n = controller.observe(w).min(max);
             shared.target.store(n, Ordering::Release);
-            ctx.progress.set_readers(idx, n);
+            ctx.progress.set_readers(*shared.current.lock(), n);
             while readers.len() < n {
                 let i = readers.len();
                 spawn(i, readers);
             }
         };
-        'files: for t in todo {
-            let mut item = t;
-            loop {
-                if ctx.ctl.checkpoint().is_err() || s.lost.load(Ordering::Acquire) {
-                    break 'files;
-                }
-                evaluate(&mut readers);
-                match send_or_interrupt(&tx, item, &ctx.ctl, POLL) {
-                    Ok(()) => break,
-                    Err(SendTimeoutError::Timeout(back)) => item = back,
-                    Err(SendTimeoutError::Disconnected(_)) => break 'files,
+        'lane: for (idx, todo) in work {
+            let s = &ctx.sources[idx];
+            'files: for t in todo {
+                let mut item = (idx, t);
+                loop {
+                    if ctx.ctl.checkpoint().is_err() {
+                        break 'lane;
+                    }
+                    if s.lost.load(Ordering::Acquire) {
+                        // This source is gone; the volume's other sources are still read.
+                        break 'files;
+                    }
+                    evaluate(&mut readers);
+                    match send_or_interrupt(&tx, item, &ctx.ctl, POLL) {
+                        Ok(()) => break,
+                        Err(SendTimeoutError::Timeout(back)) => item = back,
+                        Err(SendTimeoutError::Disconnected(_)) => break 'lane,
+                    }
                 }
             }
         }
@@ -1004,7 +1052,7 @@ fn run_lane(ctx: &Arc<RunCtx>, idx: usize, todo: Vec<Todo>, cpu_tx: Sender<CpuJo
             let _ = r.join();
         }
     });
-    ctx.progress.set_readers(idx, 0);
+    ctx.progress.set_readers(*shared.current.lock(), 0);
 }
 
 /// `tx.send_timeout(item, timeout)` that also ends, as a timeout, the moment the run is paused or cancelled: the
@@ -1060,14 +1108,15 @@ fn recv_or_interrupt<T>(
 
 fn reader_loop(
     ctx: &RunCtx,
-    idx: usize,
     reader: usize,
     shared: &LaneShared,
-    rx: &Receiver<Todo>,
+    rx: &Receiver<(usize, Todo)>,
     cpu_tx: &Sender<CpuJob>,
 ) {
+    // The source of the file read last: its "current folder" is cleared when the reader moves on or ends.
+    let mut last: Option<usize> = None;
     loop {
-        if ctx.ctl.is_cancelled() || ctx.sources[idx].lost.load(Ordering::Acquire) {
+        if ctx.ctl.is_cancelled() {
             break;
         }
         if reader >= shared.target.load(Ordering::Acquire) {
@@ -1080,12 +1129,26 @@ fn reader_loop(
             continue;
         }
         match recv_or_interrupt(rx, &ctx.ctl, POLL) {
-            Ok(t) => process_file(ctx, idx, reader, shared, t, cpu_tx),
+            Ok((idx, t)) => {
+                if last != Some(idx) {
+                    if let Some(prev) = last.replace(idx) {
+                        ctx.progress.set_dir(prev, reader, None);
+                    }
+                    shared.read_on(ctx, idx);
+                }
+                // A file of a source that went away is left as it is (the source is incomplete); the readers
+                // go on with the volume's other sources.
+                if !ctx.sources[idx].lost.load(Ordering::Acquire) {
+                    process_file(ctx, idx, reader, shared, t, cpu_tx);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    ctx.progress.set_dir(idx, reader, None);
+    if let Some(idx) = last {
+        ctx.progress.set_dir(idx, reader, None);
+    }
 }
 
 /// Human wording of an I/O error kind for failure records.

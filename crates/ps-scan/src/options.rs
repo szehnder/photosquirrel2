@@ -138,6 +138,10 @@ pub struct ScanOptions {
     pub scan_start_check_timeout: Duration,
     /// Overrides the volume UUID the online check compares with the recorded one (tests).
     pub volume_uuid: Option<VolumeUuidFn>,
+    /// Overrides the volume identity that groups a run's sources into I/O lanes (ADR-0147; tests): sources given
+    /// the same identity share a lane, a source given `None` has a lane of its own. Without the override it is
+    /// the volume UUID found when the scan starts, else the recorded one.
+    pub lane_volume: Option<VolumeUuidFn>,
 }
 
 impl Default for ScanOptions {
@@ -168,6 +172,7 @@ impl Default for ScanOptions {
             online_check_timeout: ONLINE_CHECK_TIMEOUT,
             scan_start_check_timeout: SCAN_START_CHECK_TIMEOUT,
             volume_uuid: None,
+            lane_volume: None,
         }
     }
 }

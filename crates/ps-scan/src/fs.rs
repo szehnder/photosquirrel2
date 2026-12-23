@@ -478,6 +478,7 @@ impl Seek for SourceFile {
 impl Drop for SourceFile {
     fn drop(&mut self) {
         if let (Some(i), Some(p)) = (&self.instr, self.path.take()) {
+            i.open_now.fetch_sub(1, Ordering::AcqRel);
             i.record_bytes(p, self.read);
         }
     }
@@ -540,10 +541,15 @@ pub struct Instrumentation {
     /// ([`Instrumentation::deny_entry`]).
     deny_list: Mutex<Vec<PathBuf>>,
     deny_entry: Mutex<Vec<PathBuf>>,
+    /// Files open now and the most that were open at once ([`Instrumentation::peak_open`]).
+    open_now: AtomicU64,
+    open_peak: AtomicU64,
 }
 
 impl Instrumentation {
     fn record_open(&self, path: &Path, file: &File) {
+        let now = self.open_now.fetch_add(1, Ordering::AcqRel) + 1;
+        self.open_peak.fetch_max(now, Ordering::AcqRel);
         let access = granted_access(file);
         self.opens.lock().push(OpenRecord {
             path: path.to_path_buf(),
@@ -638,6 +644,12 @@ impl Instrumentation {
         self.opens.lock().len()
     }
 
+    /// The most source files that were open at the same time since the last [`Instrumentation::reset`]: how many
+    /// readers were really in a volume's files at once.
+    pub fn peak_open(&self) -> u64 {
+        self.open_peak.load(Ordering::Acquire)
+    }
+
     /// Bytes read per file (accumulated when each handle closes).
     pub fn bytes_per_file(&self) -> HashMap<PathBuf, u64> {
         self.bytes.lock().clone()
@@ -665,6 +677,8 @@ impl Instrumentation {
     /// Forget everything recorded so far.
     pub fn reset(&self) {
         self.opens.lock().clear();
+        self.open_peak
+            .store(self.open_now.load(Ordering::Acquire), Ordering::Release);
         self.bytes.lock().clear();
         self.total_bytes.store(0, Ordering::Relaxed);
         self.read_dirs.store(0, Ordering::Relaxed);
