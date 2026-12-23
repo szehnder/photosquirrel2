@@ -37,6 +37,7 @@ pub mod plan;
 pub mod profile;
 pub mod quarantine;
 pub mod rename;
+pub mod summary;
 pub mod xmp;
 
 pub use copy::{CopyConfig, CopyError, CopyHooks, CopyOutcome, NoHooks};
@@ -58,6 +59,10 @@ pub use plan::{
 };
 pub use profile::ProfileSettings;
 pub use rename::RenameMethod;
+pub use summary::{
+    AlsoOn, DriveSummaries, DriveSummary, SourceState, Tally, WipeBlocker, WipeVerdict,
+    summarize_drives,
+};
 
 /// Directory inside the library holding PhotoSquirrel's own files (manifest).
 pub const LIBRARY_META_DIR: &str = ".photosquirrel";
