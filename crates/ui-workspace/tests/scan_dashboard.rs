@@ -1395,3 +1395,44 @@ fn scenario_sources_sources_row_shows_the_volume_label_and_last_seen(cx: &mut Te
         Some("Re-link…")
     );
 }
+
+#[gpui_kit::test]
+fn scenario_scan_progress_dashboard_says_folders_were_not_read(cx: &mut TestAppContext) {
+    let mut r = rig(cx, one_small_source());
+    r.backend.scan.set_unread(vec![
+        "1: Photos/2012".to_owned(),
+        "1: Photos/2020".to_owned(),
+        "1: Shared/Mom".to_owned(),
+    ]);
+    start_all(&mut r);
+    r.wait("the run to complete", |r| {
+        r.snap(|s| s.status) == Some(RunStatus::Completed)
+    });
+    r.wait("the notice", |r| exists("summary-unread-notice", &mut r.cx));
+    let text = label("summary-unread-notice", &mut r.cx).unwrap();
+    assert!(text.starts_with("3 folders could not be read."), "{text}");
+    assert!(
+        text.contains("Their photos were left as they are (nothing was marked missing)"),
+        "{text}"
+    );
+    assert_eq!(
+        label("summary-unread-names", &mut r.cx).as_deref(),
+        Some("1: Photos/2012, 1: Photos/2020, 1: Shared/Mom")
+    );
+    // One folder reads differently; none shows no notice.
+    assert!(
+        ui_workspace::views::scan_dashboard::unread_text(1)
+            .starts_with("1 folder could not be read. Its photos were left as they are")
+    );
+}
+
+#[gpui_kit::test]
+fn no_unread_notice_when_every_folder_was_read(cx: &mut TestAppContext) {
+    let mut r = rig(cx, one_small_source());
+    start_all(&mut r);
+    r.wait("the run to complete", |r| {
+        r.snap(|s| s.status) == Some(RunStatus::Completed)
+    });
+    r.tick(500);
+    assert!(!exists("summary-unread-notice", &mut r.cx));
+}

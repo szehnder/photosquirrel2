@@ -459,6 +459,7 @@ fn summary_card(
             )
         })
         .children(damaged_notice(o, cx))
+        .children(unread_notice(o, cx))
         .children(undecoded_notices(m, o, cx))
         .when(o.needs_refresh > 0, |d| {
             let mon = m.entity.clone();
@@ -512,6 +513,80 @@ pub fn damaged_text(n: u64) -> String {
     format!(
         "{files} could not be read (cut short or corrupt). {they} catalogued and copied as is; keep the original \
          card or drive until you have checked {them}."
+    )
+}
+
+/// "3 folders could not be read ...": what the run summary's warning says about folders the scan could not list.
+pub fn unread_text(n: u64) -> String {
+    let (folders, their, they) = if n == 1 {
+        ("1 folder".to_owned(), "Its", "it")
+    } else {
+        (format!("{} folders", format_count(n)), "Their", "they")
+    };
+    format!(
+        "{folders} could not be read. {their} photos were left as they are (nothing was marked missing); scan again          once {they} can be read."
+    )
+}
+
+/// The run summary's warning about folders the run could not read, with the first of them by name.
+fn unread_notice(o: &RunOverview, cx: &App) -> Option<AnyElement> {
+    if o.unread == 0 {
+        return None;
+    }
+    let colors = *ui_theme::colors(cx);
+    let text = unread_text(o.unread);
+    let shown = 5usize;
+    let mut names = o
+        .unread_names
+        .iter()
+        .take(shown)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = (o.unread as usize).saturating_sub(shown.min(o.unread_names.len()));
+    if more > 0 && !names.is_empty() {
+        names.push_str(&format!(" and {} more", format_count(more as u64)));
+    }
+    Some(
+        h_flex()
+            .w_full()
+            .gap(Tokens::space(2.0))
+            .items_start()
+            .p(Tokens::space(2.5))
+            .rounded(Tokens::RADIUS_MD)
+            .bg(Colors::tint(colors.warning, 0.10))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .size(Tokens::icon_sm())
+                    .text_color(colors.warning),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(Tokens::space(1.0))
+                    .child(
+                        div()
+                            .id("summary-unread-notice")
+                            .test_support()
+                            .aria_label(SharedString::from(text.clone()))
+                            .text_size(Tokens::text_sm())
+                            .text_color(colors.text)
+                            .child(text),
+                    )
+                    .when(!names.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("summary-unread-names")
+                                .test_support()
+                                .aria_label(SharedString::from(names.clone()))
+                                .text_size(Tokens::text_sm())
+                                .text_color(colors.text_muted)
+                                .child(names),
+                        )
+                    }),
+            )
+            .into_any_element(),
     )
 }
 

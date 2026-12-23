@@ -1693,3 +1693,72 @@ fn scenario_cli_sources_list_rechecks_every_source() {
     std::fs::rename(&away, &root).unwrap();
     assert_eq!(status(), "online");
 }
+
+/// A folder that cannot be listed (permissions taken away for real, so Unix only; the engine's own tests inject the
+/// failure on every system): the scan names it, says its photos were left as they are, and marks nothing missing.
+#[cfg(unix)]
+#[test]
+fn scenario_scan_progress_scan_json_names_the_folders_not_read() {
+    use std::os::unix::fs::PermissionsExt;
+    fn chmod(p: &Path, mode: u32) -> std::io::Result<()> {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    }
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = chmod(&self.0, 0o755);
+        }
+    }
+    let photos = tempfile::tempdir().unwrap();
+    for (rel, seed) in [("Trip/a.jpg", 1u64), ("Trip/b.jpg", 2), ("Home/c.jpg", 3)] {
+        let p = photos.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, ps_fixtures::media::jpeg(640, 480, seed, 85)).unwrap();
+    }
+    let data = tempfile::tempdir().unwrap();
+    ok(
+        data.path(),
+        &["sources", "add", photos.path().to_str().unwrap()],
+    );
+    ok(data.path(), &["scan"]);
+    let trip = photos.path().join("Trip");
+    chmod(&trip, 0o000).unwrap();
+    let _restore = Restore(trip.clone());
+    if std::fs::read_dir(&trip).is_ok() {
+        eprintln!("SKIPPED: this user can list a folder without permissions (root)");
+        return;
+    }
+    let out = ok(data.path(), &["--json", "scan"]);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let summary: Value = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["data"]["incomplete_sources"].is_array())
+        .unwrap_or_else(|| panic!("{out}"));
+    let s = &summary["data"];
+    assert_eq!(
+        s["sources"][0]["unread"],
+        serde_json::json!(["Trip"]),
+        "{s}"
+    );
+    assert_eq!(s["sources"][0]["walk_errors"], 1);
+    assert_eq!(s["diff"]["unread"], 2, "{s}");
+    assert_eq!(s["diff"]["missing"], 0, "{s}");
+    // Text: named, and the photos were left as they are.
+    let out = ok(data.path(), &["scan"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains(
+            "1 folder could not be read: the 2 catalogued files under it were left as they are (not marked missing)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("  not read: source 1: Trip"), "{text}");
+    assert!(text.contains("0 missing"), "{text}");
+    // Readable again: nothing is named and nothing is missing.
+    chmod(&trip, 0o755).unwrap();
+    let out = ok(data.path(), &["scan"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!text.contains("could not be read:"), "{text}");
+    assert!(text.contains("3 unchanged, 0 missing"), "{text}");
+}
