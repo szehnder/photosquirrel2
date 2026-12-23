@@ -57,6 +57,8 @@ measured; for M1, the ground-truth corpus gate (ADR-0025: precision >= 0.995, re
 - **New dependency of consequence, file format, crate boundary or perf budget -> new ADR.**
 - Tests never touch real user folders; use `ps-fixtures` corpora in temp dirs. LLM tests use recorded fixtures
   (`PHOTOSQUIRREL_LIVE_LLM=1` for live LM Studio tests).
+- **No secrets in the repository.** `just hooks` (once per clone) turns on the gitleaks pre-commit hook in `.githooks/`;
+  never commit with `--no-verify`. A false positive goes into `.gitleaksignore` by fingerprint.
 - Prefer verifying through `photosquirrel-cli` (ADR-0027) and headless `#[gpui_kit::test]` UI tests. GUI launches
   pop windows on the developer's desktop; use `cargo xtask screenshot` for visual checks.
 

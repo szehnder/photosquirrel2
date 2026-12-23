@@ -1,0 +1,9 @@
+#!/bin/sh
+# Refuses a commit whose staged changes contain a secret (gitleaks). Enable once per clone: `just hooks`
+# (git config core.hooksPath .githooks). A false positive: add its fingerprint to .gitleaksignore, never --no-verify.
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "pre-commit: gitleaks is not installed; the commit is refused so that no secret slips through." >&2
+    echo "  macOS: brew install gitleaks   Linux/Windows: https://github.com/gitleaks/gitleaks#installing" >&2
+    exit 1
+fi
+exec gitleaks git --pre-commit --staged --redact --no-banner

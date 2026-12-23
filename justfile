@@ -93,3 +93,7 @@ bench:
 # Build the Linux installers into target/packages (needs Docker).
 package:
     cargo xtask package --docker
+
+# Turn on the repository's git hooks for this clone (gitleaks refuses a commit that stages a secret).
+hooks:
+    git config core.hooksPath .githooks
