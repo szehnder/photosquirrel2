@@ -25,6 +25,14 @@ use crate::model::{FileErrorRecord, FileKey, FileRecord, RunRecord, SourceRecord
 /// Largest detail page (ADR-0018).
 pub const PAGE_SIZE: usize = 512;
 
+/// A row whose analysis a byte-identical file takes over ([`Readers::analysis_donor`], ADR-0144).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnalysisDonor {
+    pub file: FileId,
+    /// Its perceptual hashes; `None` for a video.
+    pub hashes: Option<PerceptualHash>,
+}
+
 /// A small pool of read-only connections.
 pub struct Readers {
     path: PathBuf,
@@ -319,6 +327,65 @@ impl Readers {
                 .flatten();
             json.map(|j| serde_json::from_str(&j).map_err(|e| CatalogError::Corrupt(e.to_string())))
                 .transpose()
+        })
+    }
+
+    /// The analysis another file's row holds for the same bytes (ADR-0144): the perceptual hashes of a row with this
+    /// **full** content identity that is analysed to the end with real preview pixels, is not waiting for a decoder
+    /// or a retry, and whose preview was converted from `colour` (the `file.colour` text of the asking file's own
+    /// colour space). `with_hashes`: the row must hold hashes of version `hash_version` (a still); otherwise it must
+    /// hold none (a video). `None` when no row qualifies, and always for a sampled identity. The smallest file id
+    /// among the rows that qualify.
+    pub fn analysis_donor(
+        &self,
+        id: &ContentId,
+        colour: &str,
+        with_hashes: bool,
+        hash_version: u8,
+    ) -> Result<Option<AnalysisDonor>> {
+        if id.kind != ps_model::ContentIdKind::Full {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let row = c
+                .prepare_cached(
+                    "SELECT id, phash, dhash, hash_version FROM file
+                     WHERE content_id = ?1 AND coalesce(identity_kind, 0) = ?2 AND stage = 3
+                       AND decoder_missing IS NULL AND decode_failure IS NULL
+                       AND preview_gen IS NULL AND preview_reason IS NULL AND colour = ?3
+                       AND ((?4 AND phash IS NOT NULL AND dhash IS NOT NULL AND hash_version = ?5)
+                            OR (NOT ?4 AND phash IS NULL))
+                     ORDER BY id LIMIT 1",
+                )?
+                .query_row(
+                    rusqlite::params![
+                        &id.digest[..],
+                        codes::identity_kind(id.kind),
+                        colour,
+                        with_hashes,
+                        i64::from(hash_version)
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row.map(|(file, p, d, v)| AnalysisDonor {
+                file: FileId(file),
+                hashes: match (p, d, v) {
+                    (Some(p), Some(d), Some(v)) => Some(PerceptualHash {
+                        phash: p as u64,
+                        dhash: d as u64,
+                        version: v as u8,
+                    }),
+                    _ => None,
+                },
+            }))
         })
     }
 
