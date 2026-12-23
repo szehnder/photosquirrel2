@@ -254,6 +254,12 @@ drive at another mount point later.
   that drive is scanned and none of the source's photos is marked missing. Plug the right drive in, or use
   **Re-link…** if it now mounts somewhere else. An offline row says when its drive was last seen. A folder added
   with an older version records its volume at its next scan.
+- **A folder that cannot be read changes nothing.** When a rescan cannot open a folder (permissions, a flaky cable
+  or share), the photos catalogued under it are left as they are: not marked missing, and their duplicate groups
+  and best copies stay. The scan summary (and `scan --json`, under each source's `unread`) names those folders.
+  Scan again once they can be read; what is really gone is marked missing then. A scan that could not compare a
+  source with the catalog, or could not write its results, ends as incomplete with the reason, and
+  `scan --resume` (or **Resume**) finishes it.
 
 ## Command line
 

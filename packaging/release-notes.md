@@ -58,6 +58,12 @@ to their resized or re-exported JPEG copies.
   scan. The Sources list shows each drive's label and when an offline drive was last seen.
 - macOS and Windows now know whether a drive is an SSD, a hard disk or a network share when a scan starts, so a hard
   disk is read by fewer readers from the first second.
+- **A folder that cannot be read no longer makes its photos "missing".** If a rescan cannot open a folder (a
+  permission change, a cable or share that hiccups), the photos already catalogued under it stay exactly as they
+  were: not missing, same duplicate groups, same best copies. The scan summary names the folders that were not read;
+  scan again once they can be read, and photos that are really gone are marked missing then. A scan whose results
+  could not be compared with, or written to, the catalog is now shown as incomplete and can be resumed, instead of
+  looking finished.
 
 ### What's new in 0.6.1
 
