@@ -263,6 +263,7 @@ impl Ctx<'_> {
                 .iter()
                 .map(|p| p.display().into_owned())
                 .collect(),
+            instead_of: f.instead_of.as_ref().map(|k| path_string(&k.source_path)),
         };
         let mtime = self.library_mtime(&f.target);
         let mut s = self.shared.lock();

@@ -14,10 +14,13 @@ pub struct SourceInfo {
     pub id: SourceId,
     /// The source's root folder (absolute).
     pub root: PathBuf,
-    /// Reachable now; keepers on offline sources are listed as unavailable and skipped.
+    /// Reachable now; a keeper on an offline source is read from a byte-identical online copy (ADR-0140) or
+    /// listed as unavailable and skipped.
     pub online: bool,
     /// For messages ("drive-b").
     pub name: String,
+    /// The label of the source's volume ("Backup 2014"), when one is recorded (ADR-0139): what to connect.
+    pub label: Option<String>,
 }
 
 /// One file of a keeper set to copy.
@@ -82,6 +85,17 @@ pub struct CopyRef {
     pub rel_path: RelPath,
     /// The member's catalog identity (no file is read to know it); `None` for a file without one.
     pub content: Option<ContentId>,
+    /// Where the member is now, relative to its source root, when a cleanup run moved it into the quarantine
+    /// folder (ADR-0034); `None`: at `rel_path`. Only used when the member is read in place of an offline
+    /// keeper (ADR-0140), read-only as for keepers (ADR-0066).
+    pub read_from: Option<RelPath>,
+}
+
+impl CopyRef {
+    /// The path to read the member from, relative to its source root.
+    pub fn read_path(&self) -> &RelPath {
+        self.read_from.as_ref().unwrap_or(&self.rel_path)
+    }
 }
 
 /// One duplicate group's keeper set (or a singleton): the unit that is exported or not.

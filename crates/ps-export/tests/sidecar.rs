@@ -94,6 +94,7 @@ fn scenario_export_manifest_record_per_file() {
             source: dup.source,
             rel_path: dup.rel_path.clone(),
             content: Some(dup.content),
+            read_from: None,
         });
         units.push(u);
     }
@@ -233,6 +234,7 @@ fn sidecar_kill_input(dir: &std::path::Path) -> ps_export::ExportInput {
         root: root.clone(),
         online: true,
         name: "drive-s".into(),
+        label: None,
     };
     let units = (0..3)
         .map(|i| {

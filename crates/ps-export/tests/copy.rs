@@ -462,6 +462,7 @@ fn kill_input(dir: &Path) -> ExportInput {
         root: root.clone(),
         online: true,
         name: "drive-k".into(),
+        label: None,
     };
     let units = names
         .iter()

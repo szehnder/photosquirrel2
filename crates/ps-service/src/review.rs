@@ -939,9 +939,23 @@ pub struct MemberCard {
     pub has_camera: bool,
     pub maker_notes: bool,
     pub format: Option<String>,
+    /// The copy's source is offline (its recorded status, ADR-0136; the review reads no file system).
+    #[serde(default)]
+    pub offline: bool,
+    /// The label of the source's volume, when recorded (ADR-0139).
+    #[serde(default)]
+    pub volume_label: Option<String>,
 }
 
 impl MemberCard {
+    /// What to connect for this copy: the volume's label, else the source's folder name.
+    pub fn drive(&self) -> &str {
+        self.volume_label
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .unwrap_or(&self.source)
+    }
+
     /// A card with nothing known but the file (a vanished catalog row).
     pub fn empty(file: FileId) -> MemberCard {
         MemberCard {
@@ -959,6 +973,8 @@ impl MemberCard {
             has_camera: false,
             maker_notes: false,
             format: None,
+            offline: false,
+            volume_label: None,
         }
     }
 
@@ -1051,16 +1067,44 @@ impl ReviewDetail {
     }
 }
 
-struct Roots(HashMap<SourceId, PathBuf>);
+/// Per source: its root, whether it is offline and its volume label.
+struct Roots(
+    HashMap<SourceId, PathBuf>,
+    HashMap<SourceId, (bool, Option<String>)>,
+);
 
 impl Roots {
     fn new(r: &Readers) -> Result<Roots> {
+        let sources = r.sources()?;
+        let drives = sources
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    (
+                        s.status != ps_model::SourceStatus::Online,
+                        s.device_hint
+                            .as_deref()
+                            .and_then(ps_scan::source::VolumeInfo::label_from_hint),
+                    ),
+                )
+            })
+            .collect();
         Ok(Roots(
-            r.sources()?
+            sources
                 .into_iter()
                 .map(|s| (s.id, path_from_bytes(&s.root)))
                 .collect(),
+            drives,
         ))
+    }
+
+    fn offline(&self, s: SourceId) -> bool {
+        self.1.get(&s).is_some_and(|d| d.0)
+    }
+
+    fn volume_label(&self, s: SourceId) -> Option<String> {
+        self.1.get(&s).and_then(|d| d.1.clone())
     }
 
     fn source_name(&self, s: SourceId) -> String {
@@ -1106,6 +1150,8 @@ fn card(r: &Readers, roots: &Roots, rec: &FileRecord) -> Result<MemberCard> {
         has_camera: f.is_some_and(|f| f.camera_model.is_some() || f.camera_make.is_some()),
         maker_notes: f.is_some_and(|f| f.has_maker_notes),
         format: rec.format.map(|x| x.label().to_owned()),
+        offline: roots.offline(rec.key.source),
+        volume_label: roots.volume_label(rec.key.source),
     })
 }
 

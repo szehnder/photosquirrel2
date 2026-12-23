@@ -237,6 +237,11 @@ impl<'a> Exports<'a> {
                         .unwrap_or_else(|| root.display().to_string()),
                     root,
                     online,
+                    // What to connect (ADR-0139): the volume's label, kept in the device hint.
+                    label: s
+                        .device_hint
+                        .as_deref()
+                        .and_then(ps_scan::source::VolumeInfo::label_from_hint),
                 }
             })
             .collect();
@@ -309,6 +314,8 @@ impl<'a> Exports<'a> {
                 rel_path: rec.key.path.clone(),
                 // The catalog identity: whether an earlier member's library copy covers the group (ADR-0092).
                 content: rec.identity,
+                // Read from the quarantine folder when it stands in for an offline keeper (ADR-0140).
+                read_from: quarantine.of(&rec.key, &rec.stat),
             })
         };
         // Sidecar content (ADR-0021, advisory): the effective insight, the AI result with the user's

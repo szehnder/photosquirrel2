@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::date::{DateOrigin, DateSource};
 use crate::disposition::CopyCheck;
-use crate::input::{ExportInput, KeeperFile, SourceInfo};
+use crate::input::{ExportInput, ExportUnit, KeeperFile, SourceInfo};
 use crate::layout::{MAX_SUFFIX, candidate, collision_key, folder_of, join, split_name};
 use crate::library::{Existing, LibraryProbe, check_copy, normalize, partial_of};
 use crate::pairs::bundles;
@@ -54,6 +54,67 @@ pub struct PlannedFile {
     pub date_precision: DatePrecision,
     /// The filing date itself (wall clock), when the keeper has one.
     pub capture: Option<ps_model::CaptureTime>,
+    /// `file`, `source` and `source_path` are a byte-identical copy read in place of this keeper-set file,
+    /// whose source is offline (ADR-0140). The target, the dates and `mtime_ns` are the keeper's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<InsteadOf>,
+}
+
+/// A source as a drive to connect: its name and, when recorded, its volume label (ADR-0139).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct DriveRef {
+    pub source: SourceId,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_label: Option<String>,
+}
+
+impl DriveRef {
+    fn of(input: &ExportInput, source: SourceId) -> DriveRef {
+        match input.source(source) {
+            Some(s) => DriveRef {
+                source,
+                name: s.name.clone(),
+                volume_label: s.label.clone().filter(|l| !l.is_empty()),
+            },
+            None => DriveRef {
+                source,
+                name: format!("source {source}"),
+                volume_label: None,
+            },
+        }
+    }
+
+    /// `"Backup 2014" (drive-b)`, or `drive-b` without a label (or when the label is the name).
+    pub fn display(&self) -> String {
+        match &self.volume_label {
+            Some(l) if *l != self.name => format!("\"{l}\" ({})", self.name),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+/// The keeper-set file a planned file is read in place of (ADR-0140).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InsteadOf {
+    pub file: FileId,
+    pub source: SourceId,
+    pub source_name: String,
+    /// The label of the keeper's volume, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_label: Option<String>,
+    pub source_path: PathBuf,
+}
+
+impl InsteadOf {
+    /// The keeper's (offline) drive.
+    pub fn drive(&self) -> DriveRef {
+        DriveRef {
+            source: self.source,
+            name: self.source_name.clone(),
+            volume_label: self.volume_label.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -87,13 +148,116 @@ pub struct PlannedBundle {
     pub better_copy_of: Vec<RelPath>,
 }
 
-/// A keeper on an offline source: listed, skipped, left pending.
+/// A keeper-set file that cannot be read now: its source is offline and no byte-identical copy is on an
+/// online source (ADR-0140), or another file of its set is in that state. Listed, skipped, left pending.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unavailable {
     pub unit: usize,
     pub file: FileId,
     pub source: SourceId,
     pub source_name: String,
+    /// The label of the source's volume, when recorded (ADR-0139).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_label: Option<String>,
+    /// Other offline sources holding a byte-identical copy: connecting any one of them, or the file's own
+    /// source, makes it readable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<DriveRef>,
+    /// This file could be read now (its source is online, or an identical online copy exists): it only waits
+    /// for another file of its set, which stays whole.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub readable: bool,
+}
+
+impl Unavailable {
+    /// The file's own drive.
+    pub fn drive(&self) -> DriveRef {
+        DriveRef {
+            source: self.source,
+            name: self.source_name.clone(),
+            volume_label: self.volume_label.clone(),
+        }
+    }
+}
+
+/// Where a keeper-set file is read from: its own path, or a byte-identical online copy (ADR-0140).
+struct ReadOf {
+    file: FileId,
+    source: SourceId,
+    path: PathBuf,
+    instead_of: Option<InsteadOf>,
+}
+
+fn online(input: &ExportInput, source: SourceId) -> bool {
+    input.source(source).is_some_and(|s| s.online)
+}
+
+/// A member of `unit` is byte-identical to `f`: another file with the same *full* content identity. Sampled
+/// identities (ADR-0011) are not proof of equal bytes and never match.
+fn identical(c: &crate::input::CopyRef, f: &KeeperFile) -> bool {
+    c.file != f.file
+        && f.content.kind == ps_model::ContentIdKind::Full
+        && c.content == Some(f.content)
+}
+
+/// Where `f` can be read now, if anywhere: itself when its source is online; else the first byte-identical
+/// member on an online source, one at its own path before one in a quarantine folder.
+fn read_of(input: &ExportInput, unit: &ExportUnit, f: &KeeperFile) -> Option<ReadOf> {
+    if online(input, f.source) {
+        return Some(ReadOf {
+            file: f.file,
+            source: f.source,
+            path: input.source_path(f.source, f.read_path())?,
+            instead_of: None,
+        });
+    }
+    let mut candidates = unit
+        .copies
+        .iter()
+        .filter(|c| identical(c, f) && online(input, c.source));
+    let c = candidates
+        .clone()
+        .find(|c| c.read_from.is_none())
+        .or_else(|| candidates.next())?;
+    let keeper = DriveRef::of(input, f.source);
+    Some(ReadOf {
+        file: c.file,
+        source: c.source,
+        path: input.source_path(c.source, c.read_path())?,
+        instead_of: Some(InsteadOf {
+            file: f.file,
+            source: f.source,
+            source_name: keeper.name,
+            volume_label: keeper.volume_label,
+            source_path: input
+                .source_path(f.source, f.read_path())
+                .unwrap_or_default(),
+        }),
+    })
+}
+
+fn unavailable(input: &ExportInput, u: usize, f: &KeeperFile, readable: bool) -> Unavailable {
+    let own = DriveRef::of(input, f.source);
+    let mut also_on: Vec<DriveRef> = Vec::new();
+    if !readable {
+        for c in &input.units[u].copies {
+            if identical(c, f) && c.source != f.source && !online(input, c.source) {
+                let d = DriveRef::of(input, c.source);
+                if !also_on.contains(&d) {
+                    also_on.push(d);
+                }
+            }
+        }
+    }
+    Unavailable {
+        unit: u,
+        file: f.file,
+        source: f.source,
+        source_name: own.name,
+        volume_label: own.volume_label,
+        also_on,
+        readable,
+    }
 }
 
 /// A keeper whose content the ledger records as exported to a library copy that is still there.
@@ -168,6 +332,9 @@ pub struct PlanTotals {
     pub bytes: u64,
     /// Identical files already in place, to adopt.
     pub adopted: u64,
+    /// Planned files read from a byte-identical copy because their keeper's source is offline (ADR-0140).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub substituted: u64,
     /// Planned files that got a ` (n)` suffix.
     pub collisions: u64,
     pub sidecars: u64,
@@ -184,6 +351,10 @@ pub struct PlanTotals {
     /// (ADR-0092), and the bytes of those keeper sets.
     pub better_copies: u64,
     pub better_copy_bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Something the user should know before confirming the plan; the export can still run.
@@ -314,6 +485,33 @@ impl Plan {
 
     pub fn files(&self) -> impl Iterator<Item = &PlannedFile> {
         self.bundles.iter().flat_map(|b| b.files.iter())
+    }
+
+    /// The drives that would make unavailable files readable, with how many files each would (a file with a
+    /// byte-identical copy on a second offline drive counts for both), by name. Files that only wait for
+    /// another file of their set are not counted.
+    pub fn drives_to_connect(&self) -> Vec<(DriveRef, u64)> {
+        let mut by: std::collections::BTreeMap<DriveRef, u64> = std::collections::BTreeMap::new();
+        for u in self.unavailable.iter().filter(|u| !u.readable) {
+            *by.entry(u.drive()).or_default() += 1;
+            for d in &u.also_on {
+                *by.entry(d.clone()).or_default() += 1;
+            }
+        }
+        let mut out: Vec<(DriveRef, u64)> = by.into_iter().collect();
+        out.sort_by(|a, b| (&a.0.name, a.0.source).cmp(&(&b.0.name, b.0.source)));
+        out
+    }
+
+    /// Planned files read from a byte-identical copy in place of an offline keeper, per keeper drive.
+    pub fn substituted_by_drive(&self) -> Vec<(DriveRef, u64)> {
+        let mut by: std::collections::BTreeMap<DriveRef, u64> = std::collections::BTreeMap::new();
+        for k in self.files().filter_map(|f| f.instead_of.as_ref()) {
+            *by.entry(k.drive()).or_default() += 1;
+        }
+        let mut out: Vec<(DriveRef, u64)> = by.into_iter().collect();
+        out.sort_by(|a, b| (&a.0.name, a.0.source).cmp(&(&b.0.name, b.0.source)));
+        out
     }
 }
 
@@ -634,21 +832,16 @@ pub fn plan(
                 reason: unit.keeper_reasons.first().cloned(),
             });
             if settings.upgrade {
-                let offline = unit
+                // A better copy on an offline source is read from a byte-identical online copy (ADR-0140).
+                let readable: Vec<bool> = unit
                     .files
                     .iter()
-                    .find(|f| !input.source(f.source).is_some_and(|s| s.online));
-                if offline.is_some() {
+                    .map(|f| read_of(input, unit, f).is_some())
+                    .collect();
+                if readable.contains(&false) {
                     // Left for later: listed as unavailable, the group stays covered.
-                    for f in &unit.files {
-                        out.unavailable.push(Unavailable {
-                            unit: u,
-                            file: f.file,
-                            source: f.source,
-                            source_name: input
-                                .source(f.source)
-                                .map_or_else(|| format!("source {}", f.source), |s| s.name.clone()),
-                        });
+                    for (f, r) in unit.files.iter().zip(readable) {
+                        out.unavailable.push(unavailable(input, u, f, r));
                     }
                 } else {
                     upgrading.push((u, earlier));
@@ -671,24 +864,23 @@ pub fn plan(
             .iter()
             .flat_map(|&u| input.units[u].files.iter().map(move |f| (u, f)))
             .collect();
-        let offline = all.iter().find_map(|(_, f)| match input.source(f.source) {
-            Some(s) if s.online => None,
-            Some(s) => Some(s.name.clone()),
-            None => Some(format!("source {}", f.source)),
-        });
-        if let Some(name) = offline {
-            for (u, f) in &all {
-                out.unavailable.push(Unavailable {
-                    unit: *u,
-                    file: f.file,
-                    source: f.source,
-                    source_name: input
-                        .source(f.source)
-                        .map_or_else(|| name.clone(), |s| s.name.clone()),
-                });
+        // Where each file is read from: itself, or a byte-identical online copy when its source is offline
+        // (ADR-0140). A bundle with a file that can be read from neither stays whole and unavailable.
+        let reads: Vec<Option<ReadOf>> = all
+            .iter()
+            .map(|(u, f)| read_of(input, &input.units[*u], f))
+            .collect();
+        if reads.iter().any(Option::is_none) {
+            for ((u, f), r) in all.iter().zip(&reads) {
+                out.unavailable.push(unavailable(input, *u, f, r.is_some()));
             }
             continue;
         }
+        let reads: HashMap<FileId, ReadOf> = all
+            .iter()
+            .zip(reads)
+            .filter_map(|((_, f), r)| r.map(|r| (f.file, r)))
+            .collect();
 
         // Keepers whose content is already in the library: a `done` ledger row whose copy is still there. The
         // row is trusted on the copy's size and recorded modification time; only a copy whose time changed
@@ -929,13 +1121,21 @@ pub fn plan(
             if n > 1 {
                 out.totals.collisions += 1;
             }
+            // The copy read (ADR-0140); the keeper file itself unless its source is offline.
+            let read = reads.get(&f.file);
+            let instead_of = read.and_then(|r| r.instead_of.clone());
+            if instead_of.is_some() {
+                out.totals.substituted += 1;
+            }
             files.push(PlannedFile {
                 unit: *u,
-                file: f.file,
-                source: f.source,
-                source_path: input
-                    .source_path(f.source, f.read_path())
-                    .unwrap_or_default(),
+                file: read.map_or(f.file, |r| r.file),
+                source: read.map_or(f.source, |r| r.source),
+                source_path: read.map(|r| r.path.clone()).unwrap_or_else(|| {
+                    input
+                        .source_path(f.source, f.read_path())
+                        .unwrap_or_default()
+                }),
                 target,
                 size: f.size,
                 mtime_ns: f.mtime_ns,
@@ -944,6 +1144,7 @@ pub fn plan(
                 date_origin: f.date_origin,
                 date_precision: f.precision,
                 capture: f.capture,
+                instead_of,
             });
             out.totals.dates.add(f.date_origin);
         }
