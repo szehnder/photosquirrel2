@@ -1129,6 +1129,45 @@ mod posters {
         );
     }
 
+    /// identical-copy-reuse (ADR-0144): a copy of a video whose poster frame is stored takes it; the tool is not
+    /// called for the copy.
+    #[test]
+    fn scenario_scanning_copy_of_a_video_takes_its_poster_frame() {
+        let _g = shared();
+        let v = videos(2);
+        let a = source("laptop", &[("IMG_0.MOV".to_owned(), v[0].clone())]);
+        let b = source(
+            "usb",
+            &[
+                ("backup/clip.mov".to_owned(), v[0].clone()),
+                ("backup/other.mov".to_owned(), v[1].clone()),
+            ],
+        );
+        let tool = Tool::working();
+        let env = env_with(tool.options());
+        let ia = env.add(&a.root);
+        completed(&env.scan(&[ia]));
+        assert_eq!(tool.calls().len(), 1, "{:?}", tool.calls());
+        let ib = env.add(&b.root);
+        let s = env.scan(&[ib]);
+        completed(&s);
+        assert_eq!(s.reused, 1, "{s:#?}");
+        // One more call: the video the backup alone holds.
+        let calls = tool.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].ends_with("other.mov"), "{calls:?}");
+        let original = env.files(ia).into_values().next().unwrap();
+        for (rel, r) in env.files(ib) {
+            assert_eq!(r.stage, Stage::Thumbed, "{rel}");
+            assert_eq!(r.preview, None, "{rel}");
+            assert_eq!(r.hashes, None, "{rel}");
+            assert_eq!(kind(&env, &r), ThumbKind::PosterFrame, "{rel}");
+        }
+        let copy = &env.files(ib)["backup/clip.mov"];
+        assert_eq!(copy.identity, original.identity);
+        assert_eq!(copy.capture_ms, original.capture_ms);
+    }
+
     /// Copies of a video on two sources get one tool call between them in a rescan (one poster item per content
     /// per run, ADR-0120), and both rows get its frame.
     #[test]

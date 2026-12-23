@@ -142,6 +142,9 @@ pub struct ScanOptions {
     /// the same identity share a lane, a source given `None` has a lane of its own. Without the override it is
     /// the volume UUID found when the scan starts, else the recorded one.
     pub lane_volume: Option<VolumeUuidFn>,
+    /// A file whose bytes are already catalogued takes that row's perceptual hashes and stored preview instead of
+    /// being decoded again (ADR-0144). On by default; benchmarks that measure the decode turn it off.
+    pub reuse_identical: bool,
 }
 
 impl Default for ScanOptions {
@@ -173,6 +176,7 @@ impl Default for ScanOptions {
             scan_start_check_timeout: SCAN_START_CHECK_TIMEOUT,
             volume_uuid: None,
             lane_volume: None,
+            reuse_identical: true,
         }
     }
 }

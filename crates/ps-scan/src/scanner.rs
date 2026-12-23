@@ -1089,6 +1089,7 @@ impl Scanner {
             },
             sources,
             changed_during_scan: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
             retries_exhausted: AtomicU64::new(0),
             groups: self.groups.clone(),
             classifier_hash: opts.classifier.stable_hash(),

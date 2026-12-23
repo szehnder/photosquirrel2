@@ -94,6 +94,8 @@ pub(crate) struct RunCtx {
     pub decode_budget: Arc<crate::memory::DecodeBudget>,
     pub sources: Vec<RunSource>,
     pub changed_during_scan: AtomicU64,
+    /// Files that took a byte-identical file's hashes and stored preview instead of being decoded (ADR-0144).
+    pub reused: AtomicU64,
     pub retries_exhausted: AtomicU64,
     /// The post-scan regroup engine (shared by every run of the scanner).
     pub groups: Arc<crate::post::GroupEngine>,
@@ -545,6 +547,7 @@ fn summarize(ctx: &RunCtx, status: RunStatus, elapsed: Duration) -> RunSummary {
         bytes_read: snap.bytes_read,
         errors: snap.errors,
         changed_during_scan: ctx.changed_during_scan.load(Ordering::Relaxed),
+        reused: ctx.reused.load(Ordering::Relaxed),
         retries_exhausted: ctx.retries_exhausted.load(Ordering::Relaxed),
         grouping: None,
         undecoded: undecoded(ctx),
@@ -798,7 +801,8 @@ enum Persist {
         is_new: bool,
         class: PhotoClass,
         analysis: Box<AnalysisResult>,
-        thumb: ThumbnailRecord,
+        /// `None`: the preview is the one already stored for these bytes (ADR-0144).
+        thumb: Option<ThumbnailRecord>,
     },
     Failed {
         idx: usize,
@@ -2517,94 +2521,110 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
     // The decoder this format needs and this machine lacks (ADR-0091), or how its decode failed (ADR-0098).
     let mut decoder_missing = None;
     let mut decode_failure = None;
-    let (hashes, mut thumb) = if probe.kind() == Some(MediaKind::Video) {
-        // The tool call takes one of the run's poster slots (ADR-0120: at most two at once, one on a rotational
-        // or network source), as a poster item's does; pause is honoured before and after the wait. The tool is
-        // killed on cancel (ADR-0114); the file then stays `probed`, like a cancelled decode.
-        let tool = ctx.opts.poster_tool.as_deref();
-        let cancelled = || ctx.ctl.is_cancelled();
-        let slot = match tool {
-            Some(_) => {
-                busy.checkpoint().ok()?;
-                let slot = ctx.posters.acquire(idx, &cancelled)?;
-                busy.checkpoint().ok()?;
-                Some(slot)
-            }
-            None => None,
-        };
-        let thumb = ps_media::thumb::video_thumbnail_with_stop(
-            &abs,
-            &probe,
-            capture,
-            tool,
-            ctx.opts.poster_timeout,
-            &cancelled,
-        )?;
-        drop(slot);
-        (None, thumb)
-    } else if let Some(decoded) = decoded {
-        // Decoded in one pass by the reader (ADR-0086); a decode error keeps the identity, with a placeholder.
-        match decoded.and_then(|d| {
-            // TIFF profiles are not read yet (ADR-0113): shown as sRGB.
-            let thumb = ps_media::thumb::thumbnail_from_image(
-                &d.image,
-                ps_model::ThumbKind::Image,
-                &ps_media::ColourSource::srgb(),
-            )?;
-            Ok((d, thumb))
-        }) {
-            Ok((d, thumb)) => (still_hashes(&d.image), thumb),
-            // Neither the probe nor the decoder could read its dimensions: not a picture, and a thumbed row
-            // without dimensions would be re-read by every rescan.
-            Err(e) if is_tiff && metadata.fields.width.is_none() => {
-                return Some(Persist::Failed {
-                    idx,
-                    path,
-                    message: format!("analysis failed: {e}"),
-                });
-            }
-            Err(e) => (None, placeholder_of(&probe, capture, &e)),
-        }
-    } else if !full {
-        (
-            None,
-            ps_media::thumb::placeholder_for(
+    // The same bytes are already analysed (ADR-0144): their hashes and their stored preview are this file's too, so
+    // nothing is decoded. A TIFF the reader decoded while reading it keeps that decode.
+    let is_video = probe.kind() == Some(MediaKind::Video);
+    let reused = match decoded {
+        None => donor(ctx, &identity, &probe, is_video),
+        Some(_) => None,
+    };
+    let (hashes, mut thumb) = if let Some(d) = reused {
+        ctx.reused.fetch_add(1, Ordering::Relaxed);
+        (d.hashes, None)
+    } else {
+        let (h, t) = if is_video {
+            // The tool call takes one of the run's poster slots (ADR-0120: at most two at once, one on a rotational
+            // or network source), as a poster item's does; pause is honoured before and after the wait. The tool is
+            // killed on cancel (ADR-0114); the file then stays `probed`, like a cancelled decode.
+            let tool = ctx.opts.poster_tool.as_deref();
+            let cancelled = || ctx.ctl.is_cancelled();
+            let slot = match tool {
+                Some(_) => {
+                    busy.checkpoint().ok()?;
+                    let slot = ctx.posters.acquire(idx, &cancelled)?;
+                    busy.checkpoint().ok()?;
+                    Some(slot)
+                }
+                None => None,
+            };
+            let thumb = ps_media::thumb::video_thumbnail_with_stop(
+                &abs,
                 &probe,
                 capture,
-                "preview unavailable (file too large)",
-                Some(ps_model::PlaceholderReason::UnsupportedVariant {
-                    detail: format!(
-                        "{} files over {} MB",
-                        probe.format.map_or("such", |f| f.label()),
-                        ANALYSIS_BUFFER_MAX_BYTES >> 20
-                    ),
-                }),
-            ),
-        )
-    } else {
-        let Ok(permit) = decode_permit(ctx, &probe, busy) else {
-            return None;
-        };
-        match ps_media::analyze_still_held(&bytes, &probe, &ctx.opts.decoders, &stop, hold(permit))
-        {
-            Ok((decoded, thumb, _)) => (still_hashes(&decoded.image), thumb),
-            Err(DecodeError::Cancelled) => return None,
-            Err(e @ (DecodeError::DecoderMissing(_) | DecodeError::Sequence)) => {
-                if let DecodeError::DecoderMissing(k) = e {
-                    decoder_missing = Some(k);
+                tool,
+                ctx.opts.poster_timeout,
+                &cancelled,
+            )?;
+            drop(slot);
+            (None, thumb)
+        } else if let Some(decoded) = decoded {
+            // Decoded in one pass by the reader (ADR-0086); a decode error keeps the identity, with a placeholder.
+            match decoded.and_then(|d| {
+                // TIFF profiles are not read yet (ADR-0113): shown as sRGB.
+                let thumb = ps_media::thumb::thumbnail_from_image(
+                    &d.image,
+                    ps_model::ThumbKind::Image,
+                    &ps_media::ColourSource::srgb(),
+                )?;
+                Ok((d, thumb))
+            }) {
+                Ok((d, thumb)) => (still_hashes(&d.image), thumb),
+                // Neither the probe nor the decoder could read its dimensions: not a picture, and a thumbed row
+                // without dimensions would be re-read by every rescan.
+                Err(e) if is_tiff && metadata.fields.width.is_none() => {
+                    return Some(Persist::Failed {
+                        idx,
+                        path,
+                        message: format!("analysis failed: {e}"),
+                    });
                 }
-                match ps_media::thumb::placeholder_for_error(&probe, capture, &e) {
-                    Some(p) => (None, p),
-                    None => unreachable!("a placeholder for every missing decoder"),
-                }
+                Err(e) => (None, placeholder_of(&probe, capture, &e)),
             }
-            // A RAW decode error of any kind keeps the file, with or without probe dimensions (ADR-0115): its
-            // identity, metadata and a placeholder that says why, never hashed (so a cut RAW cannot join or
-            // outrank its camera JPEG), exported as is. Only a damaged file (`Failed`: cut short, or a damaged
-            // preview) is reported; an unknown camera or a RAW without a preview is a variant not supported.
-            Err(e) if probe.format.is_some_and(ps_model::Format::is_raw) => {
-                if matches!(e, DecodeError::Failed(_)) {
-                    ctx.progress.error(RecentError {
+        } else if !full {
+            (
+                None,
+                ps_media::thumb::placeholder_for(
+                    &probe,
+                    capture,
+                    "preview unavailable (file too large)",
+                    Some(ps_model::PlaceholderReason::UnsupportedVariant {
+                        detail: format!(
+                            "{} files over {} MB",
+                            probe.format.map_or("such", |f| f.label()),
+                            ANALYSIS_BUFFER_MAX_BYTES >> 20
+                        ),
+                    }),
+                ),
+            )
+        } else {
+            let Ok(permit) = decode_permit(ctx, &probe, busy) else {
+                return None;
+            };
+            match ps_media::analyze_still_held(
+                &bytes,
+                &probe,
+                &ctx.opts.decoders,
+                &stop,
+                hold(permit),
+            ) {
+                Ok((decoded, thumb, _)) => (still_hashes(&decoded.image), thumb),
+                Err(DecodeError::Cancelled) => return None,
+                Err(e @ (DecodeError::DecoderMissing(_) | DecodeError::Sequence)) => {
+                    if let DecodeError::DecoderMissing(k) = e {
+                        decoder_missing = Some(k);
+                    }
+                    match ps_media::thumb::placeholder_for_error(&probe, capture, &e) {
+                        Some(p) => (None, p),
+                        None => unreachable!("a placeholder for every missing decoder"),
+                    }
+                }
+                // A RAW decode error of any kind keeps the file, with or without probe dimensions (ADR-0115): its
+                // identity, metadata and a placeholder that says why, never hashed (so a cut RAW cannot join or
+                // outrank its camera JPEG), exported as is. Only a damaged file (`Failed`: cut short, or a damaged
+                // preview) is reported; an unknown camera or a RAW without a preview is a variant not supported.
+                Err(e) if probe.format.is_some_and(ps_model::Format::is_raw) => {
+                    if matches!(e, DecodeError::Failed(_)) {
+                        ctx.progress.error(RecentError {
                         source: ctx.sources[idx].id,
                         path: path.clone(),
                         stage: Stage::Thumbed,
@@ -2612,15 +2632,15 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
                             "could not be read ({e}); it is catalogued with a placeholder and exported as is"
                         ),
                     });
+                    }
+                    (None, placeholder_of(&probe, capture, &e))
                 }
-                (None, placeholder_of(&probe, capture, &e))
-            }
-            // A HEIC or AVIF the decoder rejects (truncated, corrupt, or larger than the decode cap) keeps its
-            // identity and metadata with a placeholder, as without a decoder: catalogued, de-duplicated by exact
-            // content and exported (ADR-0095, as a re-decode does, ADR-0091). Reported, never `unreadable`.
-            Err(e) if is_system_or_av1_still(&probe) => {
-                decode_failure = failure_record(ctx, &probe, &e, None);
-                ctx.progress.error(RecentError {
+                // A HEIC or AVIF the decoder rejects (truncated, corrupt, or larger than the decode cap) keeps its
+                // identity and metadata with a placeholder, as without a decoder: catalogued, de-duplicated by exact
+                // content and exported (ADR-0095, as a re-decode does, ADR-0091). Reported, never `unreadable`.
+                Err(e) if is_system_or_av1_still(&probe) => {
+                    decode_failure = failure_record(ctx, &probe, &e, None);
+                    ctx.progress.error(RecentError {
                     source: ctx.sources[idx].id,
                     path: path.clone(),
                     stage: Stage::Thumbed,
@@ -2628,27 +2648,27 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
                         "could not be decoded ({e}); it is catalogued with a placeholder and exported as is"
                     ),
                 });
-                let reason = ps_media::thumb::reason_for_error(&e).unwrap_or(
-                    ps_model::PlaceholderReason::Unreadable {
-                        message: e.to_string(),
-                    },
-                );
-                (
-                    None,
-                    ps_media::thumb::placeholder_for(
-                        &probe,
-                        capture,
-                        &format!("preview unavailable (could not be decoded: {e})"),
-                        Some(reason),
-                    ),
-                )
-            }
-            // A recognised still with dimensions whose decode failed (ADR-0109, amending ADR-0055): catalogued with
-            // its identity, metadata and a placeholder that says why, never hashed. A variant this version does not
-            // decode is not an error; data the decoder rejected is reported.
-            Err(e) if probe.display.is_some() || metadata.fields.width.is_some() => {
-                if !matches!(e, DecodeError::Unsupported(_) | DecodeError::TooLarge(_)) {
-                    ctx.progress.error(RecentError {
+                    let reason = ps_media::thumb::reason_for_error(&e).unwrap_or(
+                        ps_model::PlaceholderReason::Unreadable {
+                            message: e.to_string(),
+                        },
+                    );
+                    (
+                        None,
+                        ps_media::thumb::placeholder_for(
+                            &probe,
+                            capture,
+                            &format!("preview unavailable (could not be decoded: {e})"),
+                            Some(reason),
+                        ),
+                    )
+                }
+                // A recognised still with dimensions whose decode failed (ADR-0109, amending ADR-0055): catalogued with
+                // its identity, metadata and a placeholder that says why, never hashed. A variant this version does not
+                // decode is not an error; data the decoder rejected is reported.
+                Err(e) if probe.display.is_some() || metadata.fields.width.is_some() => {
+                    if !matches!(e, DecodeError::Unsupported(_) | DecodeError::TooLarge(_)) {
+                        ctx.progress.error(RecentError {
                         source: ctx.sources[idx].id,
                         path: path.clone(),
                         stage: Stage::Thumbed,
@@ -2656,21 +2676,23 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
                             "could not be read ({e}); it is catalogued with a placeholder and exported as is"
                         ),
                     });
+                    }
+                    (None, placeholder_of(&probe, capture, &e))
                 }
-                (None, placeholder_of(&probe, capture, &e))
+                Err(e) => {
+                    return Some(Persist::Failed {
+                        idx,
+                        path,
+                        message: format!("analysis failed: {e}"),
+                    });
+                }
             }
-            Err(e) => {
-                return Some(Persist::Failed {
-                    idx,
-                    path,
-                    message: format!("analysis failed: {e}"),
-                });
-            }
-        }
+        };
+        (h, Some(t))
     };
     drop(bytes);
     // Placeholders carry this run's decoder generation of their format (ADR-0109).
-    let preview = stamp(ctx, &mut thumb, probe.format);
+    let preview = thumb.as_mut().and_then(|t| stamp(ctx, t, probe.format));
     Some(Persist::Done {
         idx,
         path,
@@ -2688,6 +2710,37 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
         }),
         thumb,
     })
+}
+
+/// The row whose analysis a file with the content `identity` takes over (ADR-0144), when the catalog has one for
+/// the same **full** identity that was analysed to the end with real pixels (see
+/// [`ps_catalog::Readers::analysis_donor`]) and the thumbnail store really holds those pixels, of this file's kind.
+/// A catalog or store that cannot be asked counts as no row: the file is decoded.
+fn donor(
+    ctx: &RunCtx,
+    identity: &ContentId,
+    probe: &ProbeRecord,
+    is_video: bool,
+) -> Option<ps_catalog::AnalysisDonor> {
+    if !ctx.opts.reuse_identical {
+        return None;
+    }
+    let d = ctx
+        .catalog
+        .read()
+        .analysis_donor(
+            identity,
+            &probe.colour.storage(),
+            !is_video,
+            ps_hash::PERCEPTUAL_HASH_VERSION,
+        )
+        .ok()??;
+    let want = if is_video {
+        ps_model::ThumbKind::PosterFrame
+    } else {
+        ps_model::ThumbKind::Image
+    };
+    (ctx.thumbs.stored_kind(identity).ok()? == Some(want)).then_some(d)
 }
 
 /// The placeholder of a failed decode, with its reason ([`ps_media::thumb::placeholder_for_error`]); a decode that
@@ -2930,8 +2983,9 @@ fn persist_batch(
     let mut seen = std::collections::HashSet::new();
     let to_store: Vec<(&ContentId, &ThumbnailRecord)> = done
         .iter()
-        .filter(|d| seen.insert(d.4.identity))
-        .map(|d| (&d.4.identity, &d.5))
+        // A file that took over a stored preview has none to store (ADR-0144).
+        .filter_map(|d| d.5.as_ref().map(|t| (&d.4.identity, t)))
+        .filter(|(id, _)| seen.insert(**id))
         .collect();
     // A stored placeholder is replaced (a preview now, or a placeholder that says why at this generation,
     // ADR-0109); stored pixels are kept, checked in the same statement (ADR-0120).

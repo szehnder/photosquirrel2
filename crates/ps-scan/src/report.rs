@@ -51,6 +51,10 @@ pub struct RunSummary {
     pub errors: u64,
     /// Files whose fingerprint changed between the walk and the read; the next rescan picks them up.
     pub changed_during_scan: u64,
+    /// Files that took the perceptual hashes and the stored preview of a byte-identical file already catalogued,
+    /// instead of being decoded (ADR-0144). 0 in `stats` stored before it existed.
+    #[serde(default)]
+    pub reused: u64,
     /// Failed files not attempted any more (ADR-0008: at most two retries).
     pub retries_exhausted: u64,
     /// The post-scan regroup (absent for cancelled runs and runs stored before it existed).
