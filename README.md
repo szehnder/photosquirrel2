@@ -248,6 +248,12 @@ drive at another mount point later.
   you switch back to its window while a folder is offline, at most every 10 seconds, and never on a timer. A share
   that does not answer within 5 seconds counts as offline. Nothing is scanned by this; scan the folder when you
   like. `photosquirrel-cli sources` re-checks on every call.
+- **Another drive at the same place is not your source.** PhotoSquirrel records which volume a folder is on (on
+  macOS, Windows and Linux) and shows its label. When a different drive is mounted where a source was
+  (`/Volumes/Untitled`, `E:`), the source stays offline, its row says "Another drive is at this path", nothing of
+  that drive is scanned and none of the source's photos is marked missing. Plug the right drive in, or use
+  **Re-link…** if it now mounts somewhere else. An offline row says when its drive was last seen. A folder added
+  with an older version records its volume at its next scan.
 
 ## Command line
 

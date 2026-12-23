@@ -49,6 +49,16 @@ Without a decoder, HEIC photos are still found, catalogued, de-duplicated as exa
 install, restart PhotoSquirrel and rescan: only those photos are read again, and they get previews and are matched
 to their resized or re-exported JPEG copies.
 
+### What's new in 0.7.0
+
+- **Two drives that mount at the same place are no longer mixed up (macOS and Windows).** PhotoSquirrel now records
+  which volume a folder is on, as it already did on Linux. If another drive is mounted where one of your sources
+  was, that source stays offline and says "Another drive is at this path": nothing of the other drive is scanned
+  and none of your photos is marked missing. Folders added with an older version record their volume at their next
+  scan. The Sources list shows each drive's label and when an offline drive was last seen.
+- macOS and Windows now know whether a drive is an SSD, a hard disk or a network share when a scan starts, so a hard
+  disk is read by fewer readers from the first second.
+
 ### What's new in 0.6.1
 
 - **Updates arrive gradually, and there is a beta channel.** A new release is offered to a few installations first
