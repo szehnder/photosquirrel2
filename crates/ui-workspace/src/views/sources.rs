@@ -301,7 +301,10 @@ impl SourcesView {
                 Colors::chip_bg(colors.warning),
             )
         };
-        let last = source_state(row, queued);
+        let last = match source_drive(row) {
+            Some(drive) => format!("{} · {drive}", source_state(row, queued)),
+            None => source_state(row, queued),
+        };
         let actions: Vec<AnyElement> = vec![
             kit::button(
                 format!("source-relink-{}", id.0),
@@ -751,6 +754,26 @@ pub fn source_state(row: &SourceRow, queued: bool) -> String {
         (true, Some(ms)) => format!("Scanned {}", ago(ms)),
         (false, Some(_)) => "First scan not finished".into(),
         (_, None) => "Not scanned yet".into(),
+    }
+}
+
+/// What a source row says about its drive (ADR-0139): the volume's label, when an offline drive was last seen, or
+/// that another drive sits at the source's path (the Re-link button is on the row).
+pub fn source_drive(row: &SourceRow) -> Option<String> {
+    if row.other_volume {
+        return Some(match &row.volume_label {
+            Some(label) => {
+                format!("Another drive is at this path, not “{label}”. Re-link it if it moved")
+            }
+            None => "Another drive is at this path. Re-link this one if it moved".into(),
+        });
+    }
+    let seen = row.last_seen_ms.filter(|_| !row.online);
+    match (&row.volume_label, seen) {
+        (Some(label), Some(ms)) => Some(format!("“{label}”, last seen {}", ago(ms))),
+        (Some(label), None) => Some(format!("“{label}”")),
+        (None, Some(ms)) => Some(format!("Last seen {}", ago(ms))),
+        (None, None) => None,
     }
 }
 

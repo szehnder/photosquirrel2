@@ -40,6 +40,12 @@ pub struct SourceRow {
     /// A scan run that covered the source completed (fill jobs aside). `false`: "Not scanned yet", or a first scan
     /// that never finished; the Sources view's primary action scans these first.
     pub first_scan_done: bool,
+    /// The label of the source's volume ("Backup 2014"), when it has one (ADR-0139).
+    pub volume_label: Option<String>,
+    /// When the source's root was last found online (ADR-0139).
+    pub last_seen_ms: Option<i64>,
+    /// Another drive is mounted at the source's path (ADR-0139): offline, and a re-link is what brings it back.
+    pub other_volume: bool,
 }
 
 impl SourceRow {
@@ -642,6 +648,9 @@ impl ScanBackend for CatalogBackend {
                 files,
                 finished,
                 first_scan_done,
+                volume_label: s.volume_label,
+                last_seen_ms: s.last_seen_ms,
+                other_volume: s.other_volume,
             });
         }
         Ok(out)
@@ -1130,6 +1139,8 @@ pub struct DemoBackend {
     pub sources_calls: std::sync::atomic::AtomicUsize,
     /// Every `sources` call blocks this long first, as a root check that waits on a network mount (tests; a real sleep).
     pub sources_delay: Mutex<std::time::Duration>,
+    /// Volume facts of simulated sources (ADR-0139): label, last seen, another drive at the path (tests).
+    pub drives: Mutex<HashMap<SourceId, (Option<String>, Option<i64>, bool)>>,
 }
 
 /// An in-memory cleanup run for [`DemoBackend`]: selecting and discarding change only these rows.
@@ -1284,6 +1295,7 @@ impl DemoBackend {
             start_busy: Mutex::new(None),
             sources_calls: std::sync::atomic::AtomicUsize::new(0),
             sources_delay: Mutex::new(std::time::Duration::ZERO),
+            drives: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1604,28 +1616,36 @@ impl ScanBackend for DemoBackend {
             Self::lock(&self.never_scanned).retain(|id| !last.contains(id));
         }
         let never = Self::lock(&self.never_scanned).clone();
+        let drives = Self::lock(&self.drives).clone();
         Ok(self
             .scan
             .sources()
             .into_iter()
-            .map(|s| SourceRow {
-                first_scan_done: !never.contains(&s.id),
-                id: s.id,
-                name: s.name.clone(),
-                root: Self::lock(&self.roots)
-                    .get(&s.id)
-                    .cloned()
-                    .unwrap_or_else(|| demo_root(&s.name)),
-                online: s.online,
-                device: s.device,
-                last_scan_ms: (!never.contains(&s.id)).then(|| now_ms() - s.id.0 * 86_400_000 * 3),
-                files: if never.contains(&s.id) { 0 } else { s.files },
-                finished: if never.contains(&s.id) {
-                    0
-                } else {
-                    s.files - s.files / (3 + s.id.0 as u64 * 4)
+            .map(|s| (drives.get(&s.id).cloned().unwrap_or_default(), s))
+            .map(
+                |((volume_label, last_seen_ms, other_volume), s)| SourceRow {
+                    volume_label,
+                    last_seen_ms,
+                    other_volume,
+                    first_scan_done: !never.contains(&s.id),
+                    id: s.id,
+                    name: s.name.clone(),
+                    root: Self::lock(&self.roots)
+                        .get(&s.id)
+                        .cloned()
+                        .unwrap_or_else(|| demo_root(&s.name)),
+                    online: s.online,
+                    device: s.device,
+                    last_scan_ms: (!never.contains(&s.id))
+                        .then(|| now_ms() - s.id.0 * 86_400_000 * 3),
+                    files: if never.contains(&s.id) { 0 } else { s.files },
+                    finished: if never.contains(&s.id) {
+                        0
+                    } else {
+                        s.files - s.files / (3 + s.id.0 as u64 * 4)
+                    },
                 },
-            })
+            )
             .collect())
     }
 

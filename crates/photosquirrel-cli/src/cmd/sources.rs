@@ -21,6 +21,12 @@ pub struct SourceRow {
     pub volume_uuid: Option<String>,
     /// The filesystem keeps file ids across mounts (ADR-0112): `false` on FAT and exFAT, `null` when not recorded.
     pub stable_file_ids: Option<bool>,
+    /// The volume's label, when it has one (ADR-0139).
+    pub volume_label: Option<String>,
+    /// When the root was last found online, Unix ms (ADR-0139); `null` when never recorded.
+    pub last_seen_ms: Option<i64>,
+    /// Another drive is mounted at the root (ADR-0139): offline; `sources relink` if the drive moved.
+    pub other_volume: bool,
     pub total_bytes: Option<u64>,
     pub files: u64,
     pub analyzed: u64,
@@ -43,6 +49,9 @@ fn row(svc: &ps_service::scan::ScanService, s: &SourceInfo) -> Result<SourceRow>
         device: s.device.as_str().to_owned(),
         volume_uuid: s.volume_uuid.clone(),
         stable_file_ids: s.stable_file_ids,
+        volume_label: s.volume_label.clone(),
+        last_seen_ms: s.last_seen_ms,
+        other_volume: s.other_volume,
         total_bytes: s.total_bytes,
         files: counts.iter().map(|(_, n)| *n).sum(),
         analyzed: n(&[Stage::Analyzed, Stage::Thumbed]),
@@ -106,16 +115,25 @@ pub fn list(ctx: &Ctx) -> Result<()> {
                     r.files.to_string(),
                     r.analyzed.to_string(),
                     r.total_bytes.map_or("-".into(), bytes),
+                    r.volume_label.clone().unwrap_or_else(|| "-".into()),
                     r.root.display().to_string(),
                 ]
             })
             .collect();
         table(
             &[
-                "ID", "STATUS", "DEVICE", "FILES", "ANALYZED", "SIZE", "ROOT",
+                "ID", "STATUS", "DEVICE", "FILES", "ANALYZED", "SIZE", "LABEL", "ROOT",
             ],
             &cells,
         );
+        for r in rows.iter().filter(|r| r.other_volume) {
+            println!(
+                "source {}: another drive is mounted at {}; if this source's drive is elsewhere: photosquirrel-cli sources relink {} <folder>",
+                r.id,
+                r.root.display(),
+                r.id
+            );
+        }
     })
 }
 

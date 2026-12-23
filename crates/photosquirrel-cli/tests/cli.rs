@@ -130,6 +130,50 @@ fn scenario_cli_data_dir_override() {
 
 /// `sources list --json` shows whether the source's filesystem keeps file ids (ADR-0112): recorded when the source is
 /// added, read back from its device hint.
+/// ADR-0139: the label and the last-seen time are in the list, and another drive at the root is said.
+#[test]
+fn sources_list_json_reports_label_and_last_seen() {
+    let data = tempfile::tempdir().unwrap();
+    ok(
+        data.path(),
+        &["sources", "add", corpus().join("drive-a").to_str().unwrap()],
+    );
+    let list = json(&ok(data.path(), &["--json", "sources", "list"]));
+    let s = &list["data"][0];
+    assert!(s["last_seen_ms"].as_i64().is_some_and(|t| t > 0), "{list}");
+    assert!(
+        s["volume_label"].is_string() || s["volume_label"].is_null(),
+        "{list}"
+    );
+    assert_eq!(s["other_volume"], Value::Bool(false), "{list}");
+    let had_uuid = s["volume_uuid"].is_string();
+    // A drive with a label that needs encoding, last seen long ago, and another volume recorded.
+    let c = rusqlite::Connection::open(data.path().join("catalog.db")).unwrap();
+    c.execute(
+        "UPDATE source SET volume_uuid = 'another-drive',
+                device_hint = 'class=rotational;fs=exfat;dev=/dev/disk4s1;label=A%3BB;ids=unstable;seen=1234'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let list = json(&ok(data.path(), &["--json", "sources", "list"]));
+    let s = &list["data"][0];
+    assert_eq!(s["volume_label"], "A;B", "{list}");
+    assert_eq!(
+        s["last_seen_ms"], 1234,
+        "an observer's look records nothing: {list}"
+    );
+    assert_eq!(s["stable_file_ids"], Value::Bool(false), "{list}");
+    // Where the platform identifies the volume, the folder at the root is on another one.
+    if had_uuid {
+        assert_eq!(s["status"], "offline", "{list}");
+        assert_eq!(s["other_volume"], Value::Bool(true), "{list}");
+        let text = String::from_utf8(ok(data.path(), &["sources", "list"]).stdout).unwrap();
+        assert!(text.contains("another drive is mounted at"), "{text}");
+        assert!(text.contains("sources relink 1"), "{text}");
+    }
+}
+
 #[test]
 fn sources_list_shows_stable_file_ids() {
     let data = tempfile::tempdir().unwrap();

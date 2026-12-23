@@ -1329,3 +1329,69 @@ fn scenario_app_shell_refresh_sources_command_in_the_palette(cx: &mut TestAppCon
     r.wait("the re-check", |r| rows_online(r) == vec![true, true]);
     assert_eq!(source_calls(&r) - before, 1);
 }
+
+/// ADR-0139: the row names the drive, says when an offline one was last seen, and says when another drive sits at
+/// the source's path (the Re-link button is on every row).
+#[gpui_kit::test]
+fn scenario_sources_sources_row_shows_the_volume_label_and_last_seen(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let three_days_ago = now - 3 * 86_400_000 - 60_000;
+    let set = |r: &Rig, other_volume: bool| {
+        let mut d = r.backend.drives.lock().unwrap();
+        d.insert(SourceId(1), (Some("Pictures SSD".into()), Some(now), false));
+        d.insert(
+            SourceId(2),
+            (
+                Some("Backup 2014".into()),
+                Some(three_days_ago),
+                other_volume,
+            ),
+        );
+    };
+    let recheck = |r: &mut Rig| {
+        let m = r.monitor();
+        r.cx.update(|_, cx| {
+            m.update(cx, |m, cx| {
+                m.recheck_sources(ui_workspace::views::scan::Recheck::Asked, cx)
+            })
+        });
+    };
+    set(&r, false);
+    recheck(&mut r);
+    r.wait("the labels", |r| {
+        label("source-row-2", &mut r.cx).is_some_and(|l| l.contains("Backup 2014"))
+    });
+    let online = label("source-row-1", &mut r.cx).unwrap();
+    assert!(online.contains("“Pictures SSD”"), "{online}");
+    assert!(
+        !online.contains("ast seen"),
+        "an online drive is here: {online}"
+    );
+    let offline = label("source-row-2", &mut r.cx).unwrap();
+    assert!(offline.contains("offline"), "{offline}");
+    assert!(
+        offline.contains("“Backup 2014”, last seen 3 days ago"),
+        "{offline}"
+    );
+    // Another drive at the source's path.
+    set(&r, true);
+    recheck(&mut r);
+    r.wait("the other-drive note", |r| {
+        label("source-row-2", &mut r.cx)
+            .is_some_and(|l| l.contains("Another drive is at this path"))
+    });
+    let other = label("source-row-2", &mut r.cx).unwrap();
+    assert!(
+        other.contains("offline") && other.contains("Re-link"),
+        "{other}"
+    );
+    assert_eq!(
+        label("source-relink-2", &mut r.cx).as_deref(),
+        Some("Re-link…")
+    );
+}
