@@ -82,6 +82,11 @@ to their resized or re-exported JPEG copies.
   copy elsewhere never counts as a copy of an original. *Show the photos only on this drive* opens them in the
   Library. On the command line: `photosquirrel-cli sources summary`.
 
+- **Backups of what was already scanned go much faster.** A file whose exact bytes PhotoSquirrel has already
+  analysed on another drive or in another folder is still read in full and compared, but no longer decoded a second
+  time: it takes the preview and the look-alike fingerprint of the copy already known. Its dates and its place in
+  folders stay its own. In our measurement a drive of byte copies of 12-megapixel JPEGs scanned 12 times faster.
+
 ### What's new in 0.6.1
 
 - **Updates arrive gradually, and there is a beta channel.** A new release is offered to a few installations first

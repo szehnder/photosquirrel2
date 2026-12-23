@@ -39,7 +39,9 @@ and copies those best copies into one clean library folder ready for Apple Photo
   drives and network shares. A rescan only looks at what changed; an interrupted scan resumes where it stopped;
   pause and cancel take effect at once. Scanning can pause by itself while a laptop runs on battery. SD cards and
   USB sticks (FAT, exFAT) rescan just as quickly after they are unplugged and inserted again. Folders added from
-  the same drive are read one after the other, so a hard disk is never asked to read two of them at once.
+  the same drive are read one after the other, so a hard disk is never asked to read two of them at once. A file
+  whose exact bytes were already analysed on another drive (a backup of a backup) is read and compared but not
+  decoded again, so a second copy of a collection scans several times faster than the first.
 - **Finds the same image at any size.** Exact duplicates by content hash, plus thumbnails, resized and recompressed
   versions by perceptual hash. Burst shots and near-identical frames are only *suggested*, never
   merged for you.
