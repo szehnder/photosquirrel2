@@ -230,6 +230,8 @@ enum Msg {
     /// [`Msg::Exec`] committed with `synchronous = FULL` (the cleanup journal, ADR-0064).
     ExecDurable(ExecFn, Sender<Result<()>>),
     Flush(Sender<WriteErrors>),
+    /// Reply when everything queued before this has been applied (nothing is committed for it).
+    Reached(Sender<()>),
     AddSource(NewSource, Sender<Result<SourceId>>),
     StartRun(
         Vec<SourceId>,
@@ -396,6 +398,15 @@ impl Writer {
         } else {
             Err(CatalogError::Write(errors))
         }
+    }
+
+    /// Wait until the writer has applied every command queued before this call. Nothing is committed for it: a
+    /// producer that would otherwise fill the queue uses it to stay one batch ahead of the writer, so a flush
+    /// (a pause, a cancel) never has a full queue to work through.
+    pub fn wait_applied(&self) -> Result<()> {
+        let (ack, rx) = bounded(1);
+        self.send(Msg::Reached(ack))?;
+        rx.recv().map_err(|_| CatalogError::WriterClosed)
     }
 
     /// Run `f` on the writer connection atomically (a savepoint inside the current batch), commit, and return
@@ -591,6 +602,9 @@ impl WriterThread {
                 Msg::Flush(ack) => {
                     self.commit_batch();
                     let _ = ack.send(std::mem::take(&mut self.errors));
+                }
+                Msg::Reached(ack) => {
+                    let _ = ack.send(());
                 }
                 Msg::Exec(f, reply, constraints) => {
                     self.constraints_dirty |= constraints;

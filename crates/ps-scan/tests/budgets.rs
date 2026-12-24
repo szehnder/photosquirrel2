@@ -226,32 +226,20 @@ fn scenario_scan_control_control_latency_within_budget() {
     println!("control latencies: {lat:?}");
     // On stderr too: `cargo xtask bench` shows a test's stderr and keeps its stdout for the measure lines.
     eprintln!("    control latencies (even trials cancel, odd trials pause): {lat:?}");
-    // The Linux runner measured a p95 near 60 ms where the parent commit measured 21 ms, and no Mac reproduces it.
-    // Until the cause is known, the release run on CI Linux also measures the scan without the two changes that
-    // could have moved it (ADR-0144 reuse, ADR-0147 one lane per volume), on stderr and outside the budget.
+    // The Linux runner measured a p95 near 55 ms where the parent commit measured 21 to 26 ms, only with identical
+    // copies reused (ADR-0144); no Mac shows it unless the catalog writer is slowed down, and then the time is the
+    // flush inside `pause` working through the writer's queue. The release run on CI Linux also measures the scan
+    // with identical files decoded again, as the control, on stderr and outside the budget.
     if cfg!(target_os = "linux") && !cfg!(debug_assertions) && std::env::var_os("CI").is_some() {
-        for (what, opts) in [
-            (
-                "identical files decoded again",
-                ScanOptions {
-                    reuse_identical: false,
-                    ..ScanOptions::default()
-                },
-            ),
-            (
-                "a lane per source",
-                ScanOptions {
-                    lane_volume: Some(std::sync::Arc::new(|_: &Path| None)),
-                    ..ScanOptions::default()
-                },
-            ),
-        ] {
-            let lat = control_latencies_with(10, false, &opts);
-            eprintln!(
-                "    control latencies, {what}: p95 {:?} of {lat:?}",
-                p95_of(lat.clone())
-            );
-        }
+        let opts = ScanOptions {
+            reuse_identical: false,
+            ..ScanOptions::default()
+        };
+        let lat = control_latencies_with(10, false, &opts);
+        eprintln!(
+            "    control latencies, identical files decoded again: p95 {:?} of {lat:?}",
+            p95_of(lat.clone())
+        );
     }
     let p95 = p95_of(lat);
     budget("control-latency-p95", p95.as_secs_f64() * 1e3, "ms", 250.0);
@@ -330,7 +318,14 @@ fn control_latencies_with(trials: usize, readers: bool, opts: &ScanOptions) -> V
         let t = Instant::now();
         let d = if pause {
             // Pause: until every reader and worker is idle.
+            let before = e.s().catalog().writer().stats();
             e.s().pause().expect("pause");
+            let (call, after) = (t.elapsed(), e.s().catalog().writer().stats());
+            // What the call itself waited for: the flush of the rows that were queued (see the budget test).
+            eprintln!(
+                "    trial {trial}: pause returned after {call:?}, having flushed {} rows",
+                after.rows_committed - before.rows_committed
+            );
             wait_snapshot(e.s(), Duration::from_secs(10), "idle", |s| {
                 s.active_workers == 0
             });

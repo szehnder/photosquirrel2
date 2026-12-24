@@ -8,7 +8,7 @@
 //!  shared:      ──bounded(2×cpu)──▶ rayon pool (cores − 1): identity, metadata, analysis decode,
 //!                          perceptual hashes, thumbnail, all from that one buffer
 //!               ──bounded(256)──▶ persist thread: thumbs.db commit, then `analyzed` + `thumbed`
-//!                          (and move re-identification) through the catalog writer
+//!                          (and move re-identification) through the catalog writer, one batch ahead of it
 //! ```
 //!
 //! Every stage reaches the catalog together with its results through the single writer, so a crash or a
@@ -3027,6 +3027,9 @@ fn persist_batch(
         thumbed.push(key.clone());
         analyzed.push((key, analysis));
     }
+    // One batch ahead of the writer, not a queue ahead: what a pause or a cancel has to wait for stays small when
+    // files arrive faster than rows can be written (copies that are not decoded again, ADR-0144).
+    let _ = ctx.catalog.writer().wait_applied();
     ctx.submit(Command::Analyzed(analyzed));
     ctx.submit(Command::Thumbed(thumbed));
 }

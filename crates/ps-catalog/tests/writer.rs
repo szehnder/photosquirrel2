@@ -67,6 +67,39 @@ fn scenario_catalog_batch_flushes_at_2000_rows() {
 }
 
 #[test]
+fn wait_applied_returns_when_the_queue_is_worked_through_and_commits_nothing() {
+    // Neither the timer nor the row limit can commit: only a flush does.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let opts = OpenOptions {
+        writer: WriterConfig {
+            max_delay: Duration::from_secs(600),
+            ..WriterConfig::default()
+        },
+        ..OpenOptions::default()
+    };
+    let cat = Catalog::open_with(tmp.path(), opts).expect("open");
+    let src = add_source(&cat, "/mnt/a");
+    let before = cat.writer().stats();
+    for chunk in 0..50 {
+        let rows: Vec<FileRow> = (chunk * 10..chunk * 10 + 10)
+            .map(|i| discovered_row(src, i))
+            .collect();
+        cat.writer().upsert_files(rows).expect("submit");
+    }
+    cat.writer().wait_applied().expect("reached");
+    assert_eq!(cat.writer().stats().commits, before.commits, "no commit");
+    assert_eq!(
+        count(&cat),
+        0,
+        "applied rows are not visible before a commit"
+    );
+    // Everything was applied already: the flush only commits.
+    cat.writer().flush().expect("flush");
+    assert_eq!(count(&cat), 500);
+    assert_eq!(cat.writer().stats().commits - before.commits, 1);
+}
+
+#[test]
 fn scenario_catalog_batch_flushes_after_100_ms() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cat = Catalog::open(tmp.path()).expect("open");
