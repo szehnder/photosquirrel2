@@ -50,11 +50,51 @@ fn medium_or_small() -> PathBuf {
     )
 }
 
+/// Configure a poster-frame tool that takes half a second per video (`scanning.poster_frame_tool`), so that a scan
+/// of the small corpus is certainly still running when the interrupt arrives: its videos keep it alive for seconds
+/// after the photos are done (at most two tool calls run at once, ADR-0120), whatever the machine's speed and
+/// however many photos are byte copies that are not decoded (ADR-0144). A cancel kills the tool (ADR-0114).
+fn slow_poster_tool(data: &Path) {
+    let dir = data.join("tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    let frame = dir.join("frame.jpg");
+    std::fs::write(&frame, ps_fixtures::media::jpeg(640, 360, 9, 85)).unwrap();
+    let tool = dir.join("slow-ffmpeg");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --warm-up ] && exit 0\nsleep 0.5\ncat '{}'\n",
+            frame.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The first start of a new executable can be slow (macOS checks it): not during the scan.
+    assert!(
+        Command::new(&tool)
+            .arg("--warm-up")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let config = data.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("settings.toml"),
+        format!("[scanning]\nposter_frame_tool = '{}'\n", tool.display()),
+    )
+    .unwrap();
+}
+
 /// Start a scan of the medium corpus (small when absent), interrupt it with SIGINT once files are being
 /// processed; returns the data folder, run id, files processed before the interrupt and the time from the interrupt
 /// to the exit.
 fn interrupted_scan() -> (tempfile::TempDir, i64, u64, Duration) {
     let data = tempfile::tempdir().unwrap();
+    slow_poster_tool(data.path());
     let root = medium_or_small();
     for d in ["drive-a", "drive-b", "drive-c"] {
         ok(
@@ -135,6 +175,10 @@ fn scenario_cli_resume_an_interrupted_run() {
 /// D5: while one process owns the catalog (a scan, here paused so it stays alive), a mutating command in a
 /// second process exits 2 with a clear message and changes nothing, read-only commands observe it, and the
 /// live run is never marked interrupted.
+///
+/// The scan starts on battery with pause on battery on (a fake power supply, as in `tests/power.rs`), so it is
+/// paused before it reads a file and cannot end before the second process runs: a scan of the small corpus that
+/// was paused from outside after its first files was often over first (ADR-0144 made it shorter still).
 #[test]
 fn second_process_mutation_refused_while_a_scan_owns_the_catalog() {
     let _one = ONE_AT_A_TIME
@@ -148,16 +192,34 @@ fn second_process_mutation_refused_while_a_scan_owns_the_catalog() {
             &["sources", "add", root.join(d).to_str().unwrap()],
         );
     }
+    let config = data.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("settings.toml"),
+        "[general]\npause_on_battery = true\n",
+    )
+    .unwrap();
+    let supply = tempfile::tempdir().unwrap();
+    for (dir, file, text) in [
+        ("BAT0", "type", "Battery\n"),
+        ("BAT0", "status", "Discharging\n"),
+        ("AC", "type", "Mains\n"),
+        ("AC", "online", "0\n"),
+    ] {
+        std::fs::create_dir_all(supply.path().join(dir)).unwrap();
+        std::fs::write(supply.path().join(dir).join(file), text).unwrap();
+    }
     let mut child = cli(data.path())
+        .env("PHOTOSQUIRREL_POWER_SUPPLY_DIR", supply.path())
         .args(["--json", "scan"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
     loop {
-        let l = out.next().expect("snapshot line").unwrap();
+        let l = out.next().expect("the power pause line").unwrap();
         let v: Value = serde_json::from_str(&l).unwrap();
-        if v["data"]["processed"].as_u64().unwrap_or(0) > 5 {
+        if v["type"] == "power" && v["data"]["event"] == "paused_on_battery" {
             break;
         }
     }
