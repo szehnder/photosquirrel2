@@ -8,7 +8,8 @@
 //! A thread blocked on a channel selects on [`Control::interrupted`] as well, so a pause or cancel wakes it at
 //! once instead of at the end of its poll: on macOS a short timed wait often ends tens of milliseconds late (timer
 //! coalescing on a loaded machine), and a cancel went through a chain of such waits (lane dispatcher, readers,
-//! workers, the pipeline's sampler).
+//! workers, the pipeline's sampler). A wait on a condition variable of its own (a reader waiting for a buffer slot)
+//! is woken through [`Control::on_interrupt`].
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -50,6 +51,18 @@ pub struct Control {
     /// The current interrupt signal: [`Control::pause`] and [`Control::cancel`] drop its sender, which wakes every
     /// thread selecting on its receiver, and put a new one in its place (none once cancelled).
     interrupt: Mutex<(Option<Sender<()>>, Receiver<()>)>,
+    /// Run by every pause and cancel, after the state changed ([`Control::on_interrupt`]).
+    wakers: Wakers,
+}
+
+/// What a pause or a cancel calls to wake waits that are neither a channel nor the pause gate.
+#[derive(Default)]
+struct Wakers(Mutex<Vec<Box<dyn Fn() + Send + Sync>>>);
+
+impl std::fmt::Debug for Wakers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wakers({})", self.0.lock().len())
+    }
 }
 
 impl Default for Control {
@@ -61,6 +74,7 @@ impl Default for Control {
             cv: Condvar::new(),
             busy: AtomicU32::new(0),
             interrupt: Mutex::new((Some(tx), rx)),
+            wakers: Wakers::default(),
         }
     }
 }
@@ -79,15 +93,27 @@ impl Control {
     }
 
     /// Wake every thread waiting on the current [`Control::interrupted`] receiver; the next waits get a new one,
-    /// or, once cancelled, one that is already disconnected.
+    /// or, once cancelled, one that is already disconnected. Then the registered wakers run.
     fn interrupt(&self, renew: bool) {
-        let mut g = self.interrupt.lock();
-        if renew {
-            let (tx, rx) = crossbeam_channel::bounded(0);
-            *g = (Some(tx), rx);
-        } else {
-            g.0 = None;
+        {
+            let mut g = self.interrupt.lock();
+            if renew {
+                let (tx, rx) = crossbeam_channel::bounded(0);
+                *g = (Some(tx), rx);
+            } else {
+                g.0 = None;
+            }
         }
+        for wake in self.wakers.0.lock().iter() {
+            wake();
+        }
+    }
+
+    /// Call `wake` at every pause and cancel, after the state changed: for a wait on a condition variable of its
+    /// own (the buffer budget's), which must end and reach its checkpoint as a channel wait does. `wake` must not
+    /// call back into this control's pause or cancel.
+    pub fn on_interrupt(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.wakers.0.lock().push(Box::new(wake));
     }
 
     pub fn state(&self) -> ControlState {

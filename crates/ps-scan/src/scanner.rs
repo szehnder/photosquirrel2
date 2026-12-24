@@ -1102,6 +1102,11 @@ impl Scanner {
             posters,
             problems: Mutex::new(Vec::new()),
         });
+        // A reader waiting for a buffer slot reaches its checkpoint the moment the run is paused or cancelled.
+        ctx.ctl.on_interrupt({
+            let budget = ctx.budget.clone();
+            move || budget.wake()
+        });
         let thread = std::thread::Builder::new()
             .name(format!("ps-scan-run-{run}"))
             .spawn({
