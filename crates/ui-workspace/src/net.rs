@@ -53,14 +53,14 @@ pub fn inet_sockets(pid: Option<u32>) -> Option<Vec<String>> {
     }
 }
 
-#[cfg(test)]
+// Every test here reads /proc/net, so the module exists only on Linux (elsewhere its imports would be unused).
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use ::core::prelude::v1::test;
 
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn sees_a_socket_this_process_opens() {
         let before = inet_sockets(None).unwrap().len();

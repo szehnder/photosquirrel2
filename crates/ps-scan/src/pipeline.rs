@@ -2,13 +2,13 @@
 //!
 //! ```text
 //!  per source:  walk thread ──diff──▶ catalog (discovered rows, missing marks)
-//!  per source:  lane dispatcher ──bounded(2×16)──▶ 1..16 reader threads
+//!  per volume:  lane dispatcher ──bounded(2×16)──▶ 1..16 reader threads (its sources one after the other)
 //!                 readers: open (read-only) → 256 KB probe → classify → `probed` / `skipped`
 //!                          candidates: byte permit → rest of the file into the same buffer
 //!  shared:      ──bounded(2×cpu)──▶ rayon pool (cores − 1): identity, metadata, analysis decode,
 //!                          perceptual hashes, thumbnail, all from that one buffer
 //!               ──bounded(256)──▶ persist thread: thumbs.db commit, then `analyzed` + `thumbed`
-//!                          (and move re-identification) through the catalog writer
+//!                          (and move re-identification) through the catalog writer, one batch ahead of it
 //! ```
 //!
 //! Every stage reaches the catalog together with its results through the single writer, so a crash or a
@@ -36,7 +36,7 @@ use ps_model::{
 use crate::control::{Busy, Cancelled, Control, ControlState};
 use crate::diff::{DiffOutput, Todo, diff};
 use crate::fs::SourceFile;
-use crate::lane::{LaneController, MAX_READERS, Window, p90};
+use crate::lane::{LaneController, MAX_READERS, Window, lane_groups, p90};
 use crate::memory::{BufferPermit, ByteBudget};
 use crate::options::ScanOptions;
 use crate::progress::Progress;
@@ -63,6 +63,9 @@ pub(crate) struct RunSource {
     pub id: SourceId,
     pub root: PathBuf,
     pub device: DeviceClass,
+    /// The identity of the volume the source is on, when it has one (ADR-0147): sources with the same identity
+    /// share one I/O lane; a source without one has a lane of its own.
+    pub volume: Option<String>,
     /// Offline before the run started.
     pub offline: bool,
     /// No fingerprint recorded yet: a completed scan records the total size and fingerprint (ADR-0121).
@@ -72,6 +75,8 @@ pub(crate) struct RunSource {
     pub symlinks_skipped: AtomicU64,
     pub walk_errors: AtomicU64,
     pub hidden_dirs_skipped: AtomicU64,
+    /// The first unread paths of the walk ([`SourceSummary::unread`]).
+    pub unread: Mutex<Vec<String>>,
 }
 
 /// Everything the threads of one run share.
@@ -89,6 +94,8 @@ pub(crate) struct RunCtx {
     pub decode_budget: Arc<crate::memory::DecodeBudget>,
     pub sources: Vec<RunSource>,
     pub changed_during_scan: AtomicU64,
+    /// Files that took a byte-identical file's hashes and stored preview instead of being decoded (ADR-0144).
+    pub reused: AtomicU64,
     pub retries_exhausted: AtomicU64,
     /// The post-scan regroup engine (shared by every run of the scanner).
     pub groups: Arc<crate::post::GroupEngine>,
@@ -106,12 +113,47 @@ pub(crate) struct RunCtx {
     pub skipped_offline: AtomicU64,
     /// The poster lane's slots (ADR-0114): poster-frame tool calls in flight.
     pub posters: crate::poster::PosterSlots,
+    /// Failures that left sources incomplete ([`RunSummary::problems`]).
+    pub problems: Mutex<Vec<String>>,
 }
 
 impl RunCtx {
     fn submit(&self, cmd: Command) {
         if let Err(e) = self.catalog.writer().submit(cmd) {
-            log::error!("scan run {}: catalog writer: {e}", self.run);
+            // The writer is shared: nothing of this run is known to be stored from here on.
+            self.problem(None, format!("the catalog refused a write: {e}"));
+        }
+    }
+
+    /// Record a failure that leaves source `idx` (every source of the run when `None`) incomplete: the run can be
+    /// resumed and reads as unfinished, instead of the failure being a log line only. The same text is kept once.
+    fn problem(&self, idx: Option<usize>, text: String) {
+        log::error!("scan run {}: {text}", self.run);
+        match idx {
+            Some(i) => self.progress.set_incomplete(i),
+            None => (0..self.sources.len()).for_each(|i| self.progress.set_incomplete(i)),
+        }
+        let mut problems = self.problems.lock();
+        if !problems.contains(&text) && problems.len() < 20 {
+            problems.push(text);
+        }
+    }
+
+    /// Flush the catalog writer; a failure is a [`RunCtx::problem`] of every source.
+    fn flush(&self, what: &str) -> bool {
+        let result = self.catalog.writer().flush().map_err(|e| e.to_string());
+        // The test hook reports a failure after the real flush, so the catalog stays in a known state.
+        let result = if self.opts.faults.flush_fails() {
+            Err("injected flush failure".to_owned())
+        } else {
+            result
+        };
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.problem(None, format!("{what} failed: {e}"));
+                false
+            }
         }
     }
 
@@ -353,9 +395,7 @@ fn fill_work(ctx: &RunCtx, scope: &ps_model::FillScope) -> Vec<Option<DiffOutput
 fn finish(ctx: &Arc<RunCtx>, started: Instant) -> RunSummary {
     // 3. Flush and record the outcome.
     ctx.progress.set_phase(ScanPhase::Finishing);
-    if let Err(e) = ctx.catalog.writer().flush() {
-        log::error!("scan run {}: flush: {e}", ctx.run);
-    }
+    ctx.flush("writing the scan's results to the catalog");
     let status = if ctx.ctl.is_cancelled() {
         RunStatus::Cancelled
     } else {
@@ -413,8 +453,11 @@ fn finish(ctx: &Arc<RunCtx>, started: Instant) -> RunSummary {
         status,
         stats: Some(summary.to_json()),
     });
-    if let Err(e) = ctx.catalog.writer().flush() {
-        log::error!("scan run {}: final flush: {e}", ctx.run);
+    if !ctx.flush("storing the scan's summary") {
+        // The stored summary may be missing or stale: what is returned and shown says so.
+        summary.problems = ctx.problems.lock().clone();
+        summary.incomplete_sources = ctx.sources.iter().map(|s| s.id).collect();
+        summary.sources.iter_mut().for_each(|s| s.incomplete = true);
     }
     ctx.progress.set_status(status);
     ctx.progress.set_phase(ScanPhase::Done);
@@ -428,7 +471,15 @@ fn record_measures(ctx: &RunCtx) {
     for s in ctx
         .sources
         .iter()
-        .filter(|s| s.measure && !s.offline && !s.lost.load(Ordering::Acquire))
+        .enumerate()
+        // An incomplete source (offline, lost, or a failed comparison or write) records nothing.
+        .filter(|(i, s)| {
+            s.measure
+                && !s.offline
+                && !s.lost.load(Ordering::Acquire)
+                && !ctx.progress.is_incomplete(*i)
+        })
+        .map(|(_, s)| s)
     {
         let rows = match ctx.catalog.read().source_measure_rows(
             s.id,
@@ -477,6 +528,7 @@ fn summarize(ctx: &RunCtx, status: RunStatus, elapsed: Duration) -> RunSummary {
             symlinks_skipped: s.symlinks_skipped.load(Ordering::Relaxed),
             walk_errors: s.walk_errors.load(Ordering::Relaxed),
             hidden_dirs_skipped: s.hidden_dirs_skipped.load(Ordering::Relaxed),
+            unread: s.unread.lock().clone(),
         })
         .collect();
     RunSummary {
@@ -495,11 +547,13 @@ fn summarize(ctx: &RunCtx, status: RunStatus, elapsed: Duration) -> RunSummary {
         bytes_read: snap.bytes_read,
         errors: snap.errors,
         changed_during_scan: ctx.changed_during_scan.load(Ordering::Relaxed),
+        reused: ctx.reused.load(Ordering::Relaxed),
         retries_exhausted: ctx.retries_exhausted.load(Ordering::Relaxed),
         grouping: None,
         undecoded: undecoded(ctx),
         damaged: damaged(ctx),
         fill: None,
+        problems: ctx.problems.lock().clone(),
     }
 }
 
@@ -568,7 +622,7 @@ fn walk_and_diff(ctx: &RunCtx, idx: usize) -> Option<DiffOutput> {
     let options = WalkOptions {
         include_hidden: ctx.opts.include_hidden,
     };
-    let w = match walk(&ctx.opts.fs, &s.root, options, &ctx.ctl, |d| {
+    let mut w = match walk(&ctx.opts.fs, &s.root, options, &ctx.ctl, |d| {
         ctx.progress.set_dir(idx, 0, Some(d.to_owned()));
     }) {
         Ok(w) => w,
@@ -593,6 +647,21 @@ fn walk_and_diff(ctx: &RunCtx, idx: usize) -> Option<DiffOutput> {
             w.hidden_dirs_skipped
         );
     }
+    *s.unread.lock() = w
+        .unread
+        .iter()
+        .map(|p| p.display().into_owned())
+        .chain(w.unread_root.then(|| ".".to_owned()))
+        .take(SourceSummary::UNREAD_NAMED)
+        .collect();
+    let unread = crate::diff::Unread::new(w.unread_root, std::mem::take(&mut w.unread));
+    if !unread.is_empty() {
+        log::warn!(
+            "source {}: {} folders or entries could not be read; the catalogued files under them are left as they are",
+            s.id,
+            w.errors.len()
+        );
+    }
     for (path, err) in &w.errors {
         if let Some(p) = RelPath::from_bytes(path.as_bytes().to_vec()) {
             ctx.progress.error(RecentError {
@@ -603,21 +672,36 @@ fn walk_and_diff(ctx: &RunCtx, idx: usize) -> Option<DiffOutput> {
             });
         }
     }
-    let mut d = match diff(
-        s.id,
-        w.entries,
-        ctx.catalog.read(),
-        &ctx.opts.classifier,
-        ctx.classifier_hash,
-        ctx.refresh_analysis,
-        &ctx.opts.decoders,
-        &ctx.opts.generations,
-        ctx.opts.poster_tool.is_some(),
-        &|id| ctx.posters.claim(id),
-    ) {
+    let diffed = if ctx.opts.faults.diff_fails() {
+        Err("injected comparison failure".to_owned())
+    } else {
+        diff(
+            s.id,
+            w.entries,
+            &unread,
+            ctx.catalog.read(),
+            &ctx.opts.classifier,
+            ctx.classifier_hash,
+            ctx.refresh_analysis,
+            &ctx.opts.decoders,
+            &ctx.opts.generations,
+            ctx.opts.poster_tool.is_some(),
+            &|id| ctx.posters.claim(id),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let mut d = match diffed {
         Ok(d) => d,
         Err(e) => {
-            log::error!("scan run {}: diff of source {}: {e}", ctx.run, s.id);
+            // Nothing of the source was compared: nothing is marked missing, and the run is not complete.
+            ctx.problem(
+                Some(idx),
+                format!(
+                    "comparing source {} ({}) with the catalog failed: {e}",
+                    s.id,
+                    s.root.display()
+                ),
+            );
             return None;
         }
     };
@@ -717,7 +801,8 @@ enum Persist {
         is_new: bool,
         class: PhotoClass,
         analysis: Box<AnalysisResult>,
-        thumb: ThumbnailRecord,
+        /// `None`: the preview is the one already stored for these bytes (ADR-0144).
+        thumb: Option<ThumbnailRecord>,
     },
     Failed {
         idx: usize,
@@ -807,19 +892,31 @@ fn run_pipeline(ctx: &Arc<RunCtx>, diffs: Vec<Option<DiffOutput>>) {
                 }
             });
 
-        // One lane per source. Each holds a sender of `lanes_done` until it returns (or unwinds): the channel is
+        // One lane per volume (ADR-0147): the sources of one volume are read by the same readers, one source after
+        // the other. Each lane holds a sender of `lanes_done` until it returns (or unwinds): the channel is
         // disconnected the moment the last lane ends.
         let (lanes_done_tx, lanes_done) = bounded::<()>(0);
-        let lanes: Vec<_> = todos
+        // Only sources with something to read take part.
+        let with_work: Vec<usize> = (0..todos.len()).filter(|i| !todos[*i].is_empty()).collect();
+        let volumes: Vec<Option<&str>> = with_work
+            .iter()
+            .map(|i| ctx.sources[*i].volume.as_deref())
+            .collect();
+        let mut todos: Vec<Option<Vec<Todo>>> = todos.into_iter().map(Some).collect();
+        let lanes: Vec<_> = lane_groups(&volumes)
             .into_iter()
-            .enumerate()
-            .filter(|(_, t)| !t.is_empty())
-            .map(|(idx, todo)| {
+            .map(|group| {
+                let lane = with_work[group[0]];
+                let work: Vec<(usize, Vec<Todo>)> = group
+                    .into_iter()
+                    .map(|g| with_work[g])
+                    .map(|idx| (idx, todos[idx].take().unwrap_or_default()))
+                    .collect();
                 let (ctx, tx, done) = (ctx.clone(), cpu_tx.clone(), lanes_done_tx.clone());
                 std::thread::Builder::new()
-                    .name(format!("ps-scan-lane-{idx}"))
+                    .name(format!("ps-scan-lane-{lane}"))
                     .spawn_scoped(sc, move || {
-                        run_lane(&ctx, idx, todo, tx);
+                        run_lane(&ctx, lane, work, tx);
                         drop(done);
                     })
             })
@@ -855,27 +952,53 @@ struct LaneShared {
     dispatch_done: AtomicBool,
     /// (bytes, chunk latencies) of the current window.
     window: Mutex<(u64, Vec<Duration>)>,
+    /// The source the lane is reading (an index into the run's sources): the one its reader count is reported on.
+    current: Mutex<usize>,
 }
 
-fn run_lane(ctx: &Arc<RunCtx>, idx: usize, todo: Vec<Todo>, cpu_tx: Sender<CpuJob>) {
-    let s = &ctx.sources[idx];
+impl LaneShared {
+    /// A reader took a file of source `idx`: when it is the first of the lane's next source, the lane's reader
+    /// count moves there. A lane's sources are read in ascending index order, so the count only moves forward
+    /// (a reader still finishing a file of the source before does not take it back).
+    fn read_on(&self, ctx: &RunCtx, idx: usize) {
+        let mut current = self.current.lock();
+        if idx > *current {
+            let n = ctx.progress.readers(*current);
+            ctx.progress.set_readers(*current, 0);
+            *current = idx;
+            ctx.progress.set_readers(idx, n);
+        }
+    }
+}
+
+/// Read the files of one volume's sources (`work`: source index and its files, in source order), one source after
+/// the other, each in directory order, with one adaptive pool of readers (ADR-0009, ADR-0147). `lane` names the
+/// threads: the index of its first source. The lane's reader count is reported on the source being read.
+fn run_lane(ctx: &Arc<RunCtx>, lane: usize, work: Vec<(usize, Vec<Todo>)>, cpu_tx: Sender<CpuJob>) {
     let max = ctx.opts.max_readers.clamp(1, MAX_READERS);
-    let mut controller = LaneController::new(s.device.initial_readers().min(max));
+    // The sources of a volume are on one device; should their recorded classes differ, the most cautious start.
+    let initial = work
+        .iter()
+        .map(|(idx, _)| ctx.sources[*idx].device.initial_readers())
+        .min()
+        .unwrap_or(1);
+    let mut controller = LaneController::new(initial.min(max));
     let shared = Arc::new(LaneShared {
         target: AtomicUsize::new(controller.readers()),
         dispatch_done: AtomicBool::new(false),
         window: Mutex::new((0, Vec::new())),
+        current: Mutex::new(lane),
     });
-    ctx.progress.set_readers(idx, controller.readers());
-    let (tx, rx) = bounded::<Todo>(2 * MAX_READERS);
+    ctx.progress.set_readers(lane, controller.readers());
+    let (tx, rx) = bounded::<(usize, Todo)>(2 * MAX_READERS);
     std::thread::scope(|sc| {
         let mut readers = Vec::new();
         let spawn = |i: usize, readers: &mut Vec<_>| {
             let (ctx, shared, rx, cpu_tx) =
                 (ctx.clone(), shared.clone(), rx.clone(), cpu_tx.clone());
             if let Ok(h) = std::thread::Builder::new()
-                .name(format!("ps-scan-read-{idx}-{i}"))
-                .spawn_scoped(sc, move || reader_loop(&ctx, idx, i, &shared, &rx, &cpu_tx))
+                .name(format!("ps-scan-read-{lane}-{i}"))
+                .spawn_scoped(sc, move || reader_loop(&ctx, i, &shared, &rx, &cpu_tx))
             {
                 readers.push(h);
             }
@@ -900,23 +1023,30 @@ fn run_lane(ctx: &Arc<RunCtx>, idx: usize, todo: Vec<Todo>, cpu_tx: Sender<CpuJo
             };
             let n = controller.observe(w).min(max);
             shared.target.store(n, Ordering::Release);
-            ctx.progress.set_readers(idx, n);
+            ctx.progress.set_readers(*shared.current.lock(), n);
             while readers.len() < n {
                 let i = readers.len();
                 spawn(i, readers);
             }
         };
-        'files: for t in todo {
-            let mut item = t;
-            loop {
-                if ctx.ctl.checkpoint().is_err() || s.lost.load(Ordering::Acquire) {
-                    break 'files;
-                }
-                evaluate(&mut readers);
-                match send_or_interrupt(&tx, item, &ctx.ctl, POLL) {
-                    Ok(()) => break,
-                    Err(SendTimeoutError::Timeout(back)) => item = back,
-                    Err(SendTimeoutError::Disconnected(_)) => break 'files,
+        'lane: for (idx, todo) in work {
+            let s = &ctx.sources[idx];
+            'files: for t in todo {
+                let mut item = (idx, t);
+                loop {
+                    if ctx.ctl.checkpoint().is_err() {
+                        break 'lane;
+                    }
+                    if s.lost.load(Ordering::Acquire) {
+                        // This source is gone; the volume's other sources are still read.
+                        break 'files;
+                    }
+                    evaluate(&mut readers);
+                    match send_or_interrupt(&tx, item, &ctx.ctl, POLL) {
+                        Ok(()) => break,
+                        Err(SendTimeoutError::Timeout(back)) => item = back,
+                        Err(SendTimeoutError::Disconnected(_)) => break 'lane,
+                    }
                 }
             }
         }
@@ -926,7 +1056,7 @@ fn run_lane(ctx: &Arc<RunCtx>, idx: usize, todo: Vec<Todo>, cpu_tx: Sender<CpuJo
             let _ = r.join();
         }
     });
-    ctx.progress.set_readers(idx, 0);
+    ctx.progress.set_readers(*shared.current.lock(), 0);
 }
 
 /// `tx.send_timeout(item, timeout)` that also ends, as a timeout, the moment the run is paused or cancelled: the
@@ -982,14 +1112,15 @@ fn recv_or_interrupt<T>(
 
 fn reader_loop(
     ctx: &RunCtx,
-    idx: usize,
     reader: usize,
     shared: &LaneShared,
-    rx: &Receiver<Todo>,
+    rx: &Receiver<(usize, Todo)>,
     cpu_tx: &Sender<CpuJob>,
 ) {
+    // The source of the file read last: its "current folder" is cleared when the reader moves on or ends.
+    let mut last: Option<usize> = None;
     loop {
-        if ctx.ctl.is_cancelled() || ctx.sources[idx].lost.load(Ordering::Acquire) {
+        if ctx.ctl.is_cancelled() {
             break;
         }
         if reader >= shared.target.load(Ordering::Acquire) {
@@ -1002,12 +1133,26 @@ fn reader_loop(
             continue;
         }
         match recv_or_interrupt(rx, &ctx.ctl, POLL) {
-            Ok(t) => process_file(ctx, idx, reader, shared, t, cpu_tx),
+            Ok((idx, t)) => {
+                if last != Some(idx) {
+                    if let Some(prev) = last.replace(idx) {
+                        ctx.progress.set_dir(prev, reader, None);
+                    }
+                    shared.read_on(ctx, idx);
+                }
+                // A file of a source that went away is left as it is (the source is incomplete); the readers
+                // go on with the volume's other sources.
+                if !ctx.sources[idx].lost.load(Ordering::Acquire) {
+                    process_file(ctx, idx, reader, shared, t, cpu_tx);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    ctx.progress.set_dir(idx, reader, None);
+    if let Some(idx) = last {
+        ctx.progress.set_dir(idx, reader, None);
+    }
 }
 
 /// Human wording of an I/O error kind for failure records.
@@ -2376,94 +2521,110 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
     // The decoder this format needs and this machine lacks (ADR-0091), or how its decode failed (ADR-0098).
     let mut decoder_missing = None;
     let mut decode_failure = None;
-    let (hashes, mut thumb) = if probe.kind() == Some(MediaKind::Video) {
-        // The tool call takes one of the run's poster slots (ADR-0120: at most two at once, one on a rotational
-        // or network source), as a poster item's does; pause is honoured before and after the wait. The tool is
-        // killed on cancel (ADR-0114); the file then stays `probed`, like a cancelled decode.
-        let tool = ctx.opts.poster_tool.as_deref();
-        let cancelled = || ctx.ctl.is_cancelled();
-        let slot = match tool {
-            Some(_) => {
-                busy.checkpoint().ok()?;
-                let slot = ctx.posters.acquire(idx, &cancelled)?;
-                busy.checkpoint().ok()?;
-                Some(slot)
-            }
-            None => None,
-        };
-        let thumb = ps_media::thumb::video_thumbnail_with_stop(
-            &abs,
-            &probe,
-            capture,
-            tool,
-            ctx.opts.poster_timeout,
-            &cancelled,
-        )?;
-        drop(slot);
-        (None, thumb)
-    } else if let Some(decoded) = decoded {
-        // Decoded in one pass by the reader (ADR-0086); a decode error keeps the identity, with a placeholder.
-        match decoded.and_then(|d| {
-            // TIFF profiles are not read yet (ADR-0113): shown as sRGB.
-            let thumb = ps_media::thumb::thumbnail_from_image(
-                &d.image,
-                ps_model::ThumbKind::Image,
-                &ps_media::ColourSource::srgb(),
-            )?;
-            Ok((d, thumb))
-        }) {
-            Ok((d, thumb)) => (still_hashes(&d.image), thumb),
-            // Neither the probe nor the decoder could read its dimensions: not a picture, and a thumbed row
-            // without dimensions would be re-read by every rescan.
-            Err(e) if is_tiff && metadata.fields.width.is_none() => {
-                return Some(Persist::Failed {
-                    idx,
-                    path,
-                    message: format!("analysis failed: {e}"),
-                });
-            }
-            Err(e) => (None, placeholder_of(&probe, capture, &e)),
-        }
-    } else if !full {
-        (
-            None,
-            ps_media::thumb::placeholder_for(
+    // The same bytes are already analysed (ADR-0144): their hashes and their stored preview are this file's too, so
+    // nothing is decoded. A TIFF the reader decoded while reading it keeps that decode.
+    let is_video = probe.kind() == Some(MediaKind::Video);
+    let reused = match decoded {
+        None => donor(ctx, &identity, &probe, is_video),
+        Some(_) => None,
+    };
+    let (hashes, mut thumb) = if let Some(d) = reused {
+        ctx.reused.fetch_add(1, Ordering::Relaxed);
+        (d.hashes, None)
+    } else {
+        let (h, t) = if is_video {
+            // The tool call takes one of the run's poster slots (ADR-0120: at most two at once, one on a rotational
+            // or network source), as a poster item's does; pause is honoured before and after the wait. The tool is
+            // killed on cancel (ADR-0114); the file then stays `probed`, like a cancelled decode.
+            let tool = ctx.opts.poster_tool.as_deref();
+            let cancelled = || ctx.ctl.is_cancelled();
+            let slot = match tool {
+                Some(_) => {
+                    busy.checkpoint().ok()?;
+                    let slot = ctx.posters.acquire(idx, &cancelled)?;
+                    busy.checkpoint().ok()?;
+                    Some(slot)
+                }
+                None => None,
+            };
+            let thumb = ps_media::thumb::video_thumbnail_with_stop(
+                &abs,
                 &probe,
                 capture,
-                "preview unavailable (file too large)",
-                Some(ps_model::PlaceholderReason::UnsupportedVariant {
-                    detail: format!(
-                        "{} files over {} MB",
-                        probe.format.map_or("such", |f| f.label()),
-                        ANALYSIS_BUFFER_MAX_BYTES >> 20
-                    ),
-                }),
-            ),
-        )
-    } else {
-        let Ok(permit) = decode_permit(ctx, &probe, busy) else {
-            return None;
-        };
-        match ps_media::analyze_still_held(&bytes, &probe, &ctx.opts.decoders, &stop, hold(permit))
-        {
-            Ok((decoded, thumb, _)) => (still_hashes(&decoded.image), thumb),
-            Err(DecodeError::Cancelled) => return None,
-            Err(e @ (DecodeError::DecoderMissing(_) | DecodeError::Sequence)) => {
-                if let DecodeError::DecoderMissing(k) = e {
-                    decoder_missing = Some(k);
+                tool,
+                ctx.opts.poster_timeout,
+                &cancelled,
+            )?;
+            drop(slot);
+            (None, thumb)
+        } else if let Some(decoded) = decoded {
+            // Decoded in one pass by the reader (ADR-0086); a decode error keeps the identity, with a placeholder.
+            match decoded.and_then(|d| {
+                // TIFF profiles are not read yet (ADR-0113): shown as sRGB.
+                let thumb = ps_media::thumb::thumbnail_from_image(
+                    &d.image,
+                    ps_model::ThumbKind::Image,
+                    &ps_media::ColourSource::srgb(),
+                )?;
+                Ok((d, thumb))
+            }) {
+                Ok((d, thumb)) => (still_hashes(&d.image), thumb),
+                // Neither the probe nor the decoder could read its dimensions: not a picture, and a thumbed row
+                // without dimensions would be re-read by every rescan.
+                Err(e) if is_tiff && metadata.fields.width.is_none() => {
+                    return Some(Persist::Failed {
+                        idx,
+                        path,
+                        message: format!("analysis failed: {e}"),
+                    });
                 }
-                match ps_media::thumb::placeholder_for_error(&probe, capture, &e) {
-                    Some(p) => (None, p),
-                    None => unreachable!("a placeholder for every missing decoder"),
-                }
+                Err(e) => (None, placeholder_of(&probe, capture, &e)),
             }
-            // A RAW decode error of any kind keeps the file, with or without probe dimensions (ADR-0115): its
-            // identity, metadata and a placeholder that says why, never hashed (so a cut RAW cannot join or
-            // outrank its camera JPEG), exported as is. Only a damaged file (`Failed`: cut short, or a damaged
-            // preview) is reported; an unknown camera or a RAW without a preview is a variant not supported.
-            Err(e) if probe.format.is_some_and(ps_model::Format::is_raw) => {
-                if matches!(e, DecodeError::Failed(_)) {
-                    ctx.progress.error(RecentError {
+        } else if !full {
+            (
+                None,
+                ps_media::thumb::placeholder_for(
+                    &probe,
+                    capture,
+                    "preview unavailable (file too large)",
+                    Some(ps_model::PlaceholderReason::UnsupportedVariant {
+                        detail: format!(
+                            "{} files over {} MB",
+                            probe.format.map_or("such", |f| f.label()),
+                            ANALYSIS_BUFFER_MAX_BYTES >> 20
+                        ),
+                    }),
+                ),
+            )
+        } else {
+            let Ok(permit) = decode_permit(ctx, &probe, busy) else {
+                return None;
+            };
+            match ps_media::analyze_still_held(
+                &bytes,
+                &probe,
+                &ctx.opts.decoders,
+                &stop,
+                hold(permit),
+            ) {
+                Ok((decoded, thumb, _)) => (still_hashes(&decoded.image), thumb),
+                Err(DecodeError::Cancelled) => return None,
+                Err(e @ (DecodeError::DecoderMissing(_) | DecodeError::Sequence)) => {
+                    if let DecodeError::DecoderMissing(k) = e {
+                        decoder_missing = Some(k);
+                    }
+                    match ps_media::thumb::placeholder_for_error(&probe, capture, &e) {
+                        Some(p) => (None, p),
+                        None => unreachable!("a placeholder for every missing decoder"),
+                    }
+                }
+                // A RAW decode error of any kind keeps the file, with or without probe dimensions (ADR-0115): its
+                // identity, metadata and a placeholder that says why, never hashed (so a cut RAW cannot join or
+                // outrank its camera JPEG), exported as is. Only a damaged file (`Failed`: cut short, or a damaged
+                // preview) is reported; an unknown camera or a RAW without a preview is a variant not supported.
+                Err(e) if probe.format.is_some_and(ps_model::Format::is_raw) => {
+                    if matches!(e, DecodeError::Failed(_)) {
+                        ctx.progress.error(RecentError {
                         source: ctx.sources[idx].id,
                         path: path.clone(),
                         stage: Stage::Thumbed,
@@ -2471,15 +2632,15 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
                             "could not be read ({e}); it is catalogued with a placeholder and exported as is"
                         ),
                     });
+                    }
+                    (None, placeholder_of(&probe, capture, &e))
                 }
-                (None, placeholder_of(&probe, capture, &e))
-            }
-            // A HEIC or AVIF the decoder rejects (truncated, corrupt, or larger than the decode cap) keeps its
-            // identity and metadata with a placeholder, as without a decoder: catalogued, de-duplicated by exact
-            // content and exported (ADR-0095, as a re-decode does, ADR-0091). Reported, never `unreadable`.
-            Err(e) if is_system_or_av1_still(&probe) => {
-                decode_failure = failure_record(ctx, &probe, &e, None);
-                ctx.progress.error(RecentError {
+                // A HEIC or AVIF the decoder rejects (truncated, corrupt, or larger than the decode cap) keeps its
+                // identity and metadata with a placeholder, as without a decoder: catalogued, de-duplicated by exact
+                // content and exported (ADR-0095, as a re-decode does, ADR-0091). Reported, never `unreadable`.
+                Err(e) if is_system_or_av1_still(&probe) => {
+                    decode_failure = failure_record(ctx, &probe, &e, None);
+                    ctx.progress.error(RecentError {
                     source: ctx.sources[idx].id,
                     path: path.clone(),
                     stage: Stage::Thumbed,
@@ -2487,27 +2648,27 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
                         "could not be decoded ({e}); it is catalogued with a placeholder and exported as is"
                     ),
                 });
-                let reason = ps_media::thumb::reason_for_error(&e).unwrap_or(
-                    ps_model::PlaceholderReason::Unreadable {
-                        message: e.to_string(),
-                    },
-                );
-                (
-                    None,
-                    ps_media::thumb::placeholder_for(
-                        &probe,
-                        capture,
-                        &format!("preview unavailable (could not be decoded: {e})"),
-                        Some(reason),
-                    ),
-                )
-            }
-            // A recognised still with dimensions whose decode failed (ADR-0109, amending ADR-0055): catalogued with
-            // its identity, metadata and a placeholder that says why, never hashed. A variant this version does not
-            // decode is not an error; data the decoder rejected is reported.
-            Err(e) if probe.display.is_some() || metadata.fields.width.is_some() => {
-                if !matches!(e, DecodeError::Unsupported(_) | DecodeError::TooLarge(_)) {
-                    ctx.progress.error(RecentError {
+                    let reason = ps_media::thumb::reason_for_error(&e).unwrap_or(
+                        ps_model::PlaceholderReason::Unreadable {
+                            message: e.to_string(),
+                        },
+                    );
+                    (
+                        None,
+                        ps_media::thumb::placeholder_for(
+                            &probe,
+                            capture,
+                            &format!("preview unavailable (could not be decoded: {e})"),
+                            Some(reason),
+                        ),
+                    )
+                }
+                // A recognised still with dimensions whose decode failed (ADR-0109, amending ADR-0055): catalogued with
+                // its identity, metadata and a placeholder that says why, never hashed. A variant this version does not
+                // decode is not an error; data the decoder rejected is reported.
+                Err(e) if probe.display.is_some() || metadata.fields.width.is_some() => {
+                    if !matches!(e, DecodeError::Unsupported(_) | DecodeError::TooLarge(_)) {
+                        ctx.progress.error(RecentError {
                         source: ctx.sources[idx].id,
                         path: path.clone(),
                         stage: Stage::Thumbed,
@@ -2515,21 +2676,23 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
                             "could not be read ({e}); it is catalogued with a placeholder and exported as is"
                         ),
                     });
+                    }
+                    (None, placeholder_of(&probe, capture, &e))
                 }
-                (None, placeholder_of(&probe, capture, &e))
+                Err(e) => {
+                    return Some(Persist::Failed {
+                        idx,
+                        path,
+                        message: format!("analysis failed: {e}"),
+                    });
+                }
             }
-            Err(e) => {
-                return Some(Persist::Failed {
-                    idx,
-                    path,
-                    message: format!("analysis failed: {e}"),
-                });
-            }
-        }
+        };
+        (h, Some(t))
     };
     drop(bytes);
     // Placeholders carry this run's decoder generation of their format (ADR-0109).
-    let preview = stamp(ctx, &mut thumb, probe.format);
+    let preview = thumb.as_mut().and_then(|t| stamp(ctx, t, probe.format));
     Some(Persist::Done {
         idx,
         path,
@@ -2547,6 +2710,37 @@ fn analyze(ctx: &RunCtx, job: CpuJob, busy: &Busy<'_>) -> Option<Persist> {
         }),
         thumb,
     })
+}
+
+/// The row whose analysis a file with the content `identity` takes over (ADR-0144), when the catalog has one for
+/// the same **full** identity that was analysed to the end with real pixels (see
+/// [`ps_catalog::Readers::analysis_donor`]) and the thumbnail store really holds those pixels, of this file's kind.
+/// A catalog or store that cannot be asked counts as no row: the file is decoded.
+fn donor(
+    ctx: &RunCtx,
+    identity: &ContentId,
+    probe: &ProbeRecord,
+    is_video: bool,
+) -> Option<ps_catalog::AnalysisDonor> {
+    if !ctx.opts.reuse_identical {
+        return None;
+    }
+    let d = ctx
+        .catalog
+        .read()
+        .analysis_donor(
+            identity,
+            &probe.colour.storage(),
+            !is_video,
+            ps_hash::PERCEPTUAL_HASH_VERSION,
+        )
+        .ok()??;
+    let want = if is_video {
+        ps_model::ThumbKind::PosterFrame
+    } else {
+        ps_model::ThumbKind::Image
+    };
+    (ctx.thumbs.stored_kind(identity).ok()? == Some(want)).then_some(d)
 }
 
 /// The placeholder of a failed decode, with its reason ([`ps_media::thumb::placeholder_for_error`]); a decode that
@@ -2789,8 +2983,9 @@ fn persist_batch(
     let mut seen = std::collections::HashSet::new();
     let to_store: Vec<(&ContentId, &ThumbnailRecord)> = done
         .iter()
-        .filter(|d| seen.insert(d.4.identity))
-        .map(|d| (&d.4.identity, &d.5))
+        // A file that took over a stored preview has none to store (ADR-0144).
+        .filter_map(|d| d.5.as_ref().map(|t| (&d.4.identity, t)))
+        .filter(|(id, _)| seen.insert(**id))
         .collect();
     // A stored placeholder is replaced (a preview now, or a placeholder that says why at this generation,
     // ADR-0109); stored pixels are kept, checked in the same statement (ADR-0120).
@@ -2832,6 +3027,9 @@ fn persist_batch(
         thumbed.push(key.clone());
         analyzed.push((key, analysis));
     }
+    // One batch ahead of the writer, not a queue ahead: what a pause or a cancel has to wait for stays small when
+    // files arrive faster than rows can be written (copies that are not decoded again, ADR-0144).
+    let _ = ctx.catalog.writer().wait_applied();
     ctx.submit(Command::Analyzed(analyzed));
     ctx.submit(Command::Thumbed(thumbed));
 }

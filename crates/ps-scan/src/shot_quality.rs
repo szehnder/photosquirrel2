@@ -17,6 +17,8 @@ pub struct FillReport {
     pub scored: u64,
     /// Thumbnails that were missing or could not be decoded (recorded as tried, not tried again).
     pub skipped: u64,
+    /// Of those, the files that took the score of another file with the same content (ADR-0144).
+    pub reused: u64,
     /// `stop` asked to end it before every file was scored.
     pub stopped: bool,
 }
@@ -45,12 +47,26 @@ pub fn fill(
             break;
         };
         let mut rows = Vec::with_capacity(page.len());
+        // Files of one content share one thumbnail, so one score (ADR-0144): this page's, else a stored one.
+        let mut seen: std::collections::HashMap<ps_model::ContentId, Option<ShotQuality>> =
+            std::collections::HashMap::new();
         for (f, content) in page {
             if stop() {
                 report.stopped = true;
                 break;
             }
-            let q = thumbs.get(&content)?.and_then(|t| score_thumbnail(&t.jpeg));
+            let known = match seen.get(&content) {
+                Some(q) => Some(*q),
+                None => catalog.read().shot_quality_of_content(&content)?,
+            };
+            let q = match known {
+                Some(q) => {
+                    report.reused += 1;
+                    q
+                }
+                None => thumbs.get(&content)?.and_then(|t| score_thumbnail(&t.jpeg)),
+            };
+            seen.insert(content, q);
             if q.is_some() {
                 report.scored += 1;
             } else {

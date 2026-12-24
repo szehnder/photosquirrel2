@@ -62,13 +62,9 @@ fn warm(root: &Path) {
     }
 }
 
-#[test]
-fn scenario_scanning_analysis_throughput_within_budget() {
-    let _cores = exclusive();
-    let files = env_count("PS_SCAN_BENCH_FILES", 2_000, 200);
-    // 50 distinct 12 MP camera JPEGs, hard-linked to `files` paths: every path is analyzed in full while the
-    // page cache holds only the distinct contents.
-    let distinct = cached("ps-scan-bench-12mp-distinct", |d| {
+/// 50 distinct 12 MP camera JPEGs, generated once.
+fn distinct_12mp() -> PathBuf {
+    cached("ps-scan-bench-12mp-distinct", |d| {
         for i in 0..50u64 {
             let jpeg = ps_fixtures::media::jpeg_with_exif(
                 4000,
@@ -79,9 +75,11 @@ fn scenario_scanning_analysis_throughput_within_budget() {
             );
             ps_fixtures::scratch::write(d.join(format!("d{i:02}.jpg")), &jpeg).expect("write");
         }
-    });
-    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
-    let root = tmp.path().join("12mp");
+    })
+}
+
+/// `files` paths under `root`, 100 per folder, hard-linked to the distinct JPEGs in turn.
+fn link_tree(distinct: &Path, root: &Path, files: usize) {
     for i in 0..files {
         let dir = root.join(format!("{:02}", i / 100));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -91,11 +89,78 @@ fn scenario_scanning_analysis_throughput_within_budget() {
         )
         .expect("link");
     }
+}
+
+/// identical-copy-reuse (ADR-0144): the scan of a second source that is a byte copy of one already scanned. The
+/// same scan with every file decoded is measured beside it and printed, not budgeted.
+#[test]
+fn scenario_scanning_identical_backup_scan_within_budget() {
+    let _cores = exclusive();
+    let files = env_count("PS_SCAN_BACKUP_FILES", 2_000, 200);
+    let distinct = distinct_12mp();
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
+    let original = tmp.path().join("original");
+    let backup = tmp.path().join("backup");
+    // The original holds each photo once; the backup is `files` byte copies of them under other paths.
+    link_tree(&distinct, &original, 50);
+    link_tree(&distinct, &backup, files);
+    warm(&distinct);
+    let run = |reuse: bool| {
+        let e = env_with(ScanOptions {
+            device_class: Some(std::sync::Arc::new(|_: &Path| {
+                ps_model::DeviceClass::SolidState
+            })),
+            reuse_identical: reuse,
+            ..ScanOptions::default()
+        });
+        let a = e.add(&original);
+        completed(&e.scan(&[a]));
+        let b = e.add(&backup);
+        let t = Instant::now();
+        let s = e.scan(&[b]);
+        let wall = t.elapsed();
+        completed(&s);
+        assert_eq!(s.stages.thumbed as usize, files, "{s:?}");
+        assert_eq!(s.reused as usize, if reuse { files } else { 0 }, "{s:?}");
+        wall
+    };
+    let decoded = run(false);
+    let mut reused: Vec<Duration> = (0..3).map(|_| run(true)).collect();
+    println!("identical backup of {files} 12 MP JPEGs, taken over: {reused:?}");
+    reused.sort();
+    let median = reused[reused.len() / 2];
+    let per = |d: Duration| d.as_secs_f64() * 1e3 / files as f64;
+    println!(
+        "decoded again: {:.2} s = {:.2} ms per file = {:.0} files/s; taken over: {:.2} s = {:.2} ms per file = {:.0} files/s ({:.1}x) on {} CPU workers",
+        decoded.as_secs_f64(),
+        per(decoded),
+        files as f64 / decoded.as_secs_f64(),
+        median.as_secs_f64(),
+        per(median),
+        files as f64 / median.as_secs_f64(),
+        decoded.as_secs_f64() / median.as_secs_f64(),
+        ps_scan::default_cpu_threads()
+    );
+    budget("rescan-identical-backup", per(median), "ms", 1.0);
+}
+
+#[test]
+fn scenario_scanning_analysis_throughput_within_budget() {
+    let _cores = exclusive();
+    let files = env_count("PS_SCAN_BENCH_FILES", 2_000, 200);
+    // 50 distinct 12 MP camera JPEGs, hard-linked to `files` paths: every path is analyzed in full while the
+    // page cache holds only the distinct contents.
+    let distinct = distinct_12mp();
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
+    let root = tmp.path().join("12mp");
+    link_tree(&distinct, &root, files);
     warm(&distinct);
     let e = env_with(ScanOptions {
         device_class: Some(std::sync::Arc::new(|_: &Path| {
             ps_model::DeviceClass::SolidState
         })),
+        // Every path is decoded: this budget is the analysis, not the reuse of ADR-0144.
+        reuse_identical: false,
         ..ScanOptions::default()
     });
     let id = e.add(&root);
@@ -159,6 +224,25 @@ fn scenario_scan_control_control_latency_within_budget() {
     let trials = env_count("PS_SCAN_LATENCY_TRIALS", 20, 20);
     let lat = control_latencies(trials, false);
     println!("control latencies: {lat:?}");
+    // On stderr too: `cargo xtask bench` shows a test's stderr and keeps its stdout for the measure lines.
+    eprintln!("    control latencies (even trials cancel, odd trials pause): {lat:?}");
+    // The Linux runner measured a p95 of 44 to 59 ms where the parent commit measured 21 ms, only with identical
+    // copies reused (ADR-0144). The cause was a PNG decode that no pause or cancel reached (ADR-0153): the corpus'
+    // second drive holds 2 to 4 megapixel PNGs among byte copies of the first, and with the copies costing nothing
+    // the scan spends its time there in those decodes, so a pause at that file count lands in one (docs/performance.md,
+    // "Control latency"). The release run on CI Linux still measures the scan with identical files decoded again,
+    // as the control, on stderr and outside the budget.
+    if cfg!(target_os = "linux") && !cfg!(debug_assertions) && std::env::var_os("CI").is_some() {
+        let opts = ScanOptions {
+            reuse_identical: false,
+            ..ScanOptions::default()
+        };
+        let lat = control_latencies_with(10, false, &opts);
+        eprintln!(
+            "    control latencies, identical files decoded again: p95 {:?} of {lat:?}",
+            p95_of(lat.clone())
+        );
+    }
     let p95 = p95_of(lat);
     budget("control-latency-p95", p95.as_secs_f64() * 1e3, "ms", 250.0);
 }
@@ -194,6 +278,10 @@ fn p95_of(mut lat: Vec<Duration>) -> Duration {
 /// Cancel (even trials) or pause (odd trials) a scan at a random moment of its analysis, `trials` times; the time
 /// until the scanner is idle. With `readers`, two threads read the catalog throughout.
 fn control_latencies(trials: usize, readers: bool) -> Vec<Duration> {
+    control_latencies_with(trials, readers, &ScanOptions::default())
+}
+
+fn control_latencies_with(trials: usize, readers: bool, opts: &ScanOptions) -> Vec<Duration> {
     let roots: Vec<PathBuf> = {
         let c = corpus();
         c.truth.drives.iter().map(|d| c.root.join(d)).collect()
@@ -201,7 +289,7 @@ fn control_latencies(trials: usize, readers: bool) -> Vec<Duration> {
     let mut lat = Vec::new();
     let mut seed = 0x5EEDu64;
     for trial in 0..trials {
-        let e = env();
+        let e = env_with(opts.clone());
         for r in &roots {
             e.add(r);
         }
@@ -232,7 +320,14 @@ fn control_latencies(trials: usize, readers: bool) -> Vec<Duration> {
         let t = Instant::now();
         let d = if pause {
             // Pause: until every reader and worker is idle.
+            let before = e.s().catalog().writer().stats();
             e.s().pause().expect("pause");
+            let (call, after) = (t.elapsed(), e.s().catalog().writer().stats());
+            // What the call itself waited for: the flush of the rows that were queued (under 1.5 ms on a runner).
+            eprintln!(
+                "    trial {trial}: pause returned after {call:?}, having flushed {} rows",
+                after.rows_committed - before.rows_committed
+            );
             wait_snapshot(e.s(), Duration::from_secs(10), "idle", |s| {
                 s.active_workers == 0
             });

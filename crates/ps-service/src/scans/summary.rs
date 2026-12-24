@@ -52,6 +52,12 @@ pub struct RunOverview {
     /// Present files of the run's sources catalogued as could not be read (damaged, ADR-0115), from one aggregate
     /// when the summary is read, so an unchanged rescan still shows them.
     pub damaged: u64,
+    /// Folders and entries of the run's sources the scan could not read (their total), and the first ones by name
+    /// (`source id: path`). The catalogued files under them were left as they are.
+    pub unread: u64,
+    pub unread_names: Vec<String>,
+    /// Failures that left sources incomplete without their being offline (a failed comparison or catalog write).
+    pub problems: Vec<String>,
 }
 
 /// One stored per-file error of a run.
@@ -123,6 +129,14 @@ impl ScanService {
                 redated: s.diff.redated,
                 needs_refresh: s.diff.still_needs_refresh(),
                 refreshed: s.diff.refreshed,
+                unread: s.sources.iter().map(|x| x.walk_errors).sum(),
+                unread_names: s
+                    .sources
+                    .iter()
+                    .flat_map(|x| x.unread.iter().map(move |p| format!("{}: {p}", x.source)))
+                    .take(ps_scan::SourceSummary::UNREAD_NAMED)
+                    .collect(),
+                problems: s.problems,
                 incomplete_sources: s.incomplete_sources,
                 redecoded: s.diff.redecoded,
                 frame_reread: s.diff.frame_reread,
@@ -152,6 +166,9 @@ impl ScanService {
                 redated: 0,
                 needs_refresh: 0,
                 refreshed: 0,
+                unread: 0,
+                unread_names: Vec::new(),
+                problems: Vec::new(),
                 incomplete_sources: Vec::new(),
                 redecoded: 0,
                 frame_reread: 0,

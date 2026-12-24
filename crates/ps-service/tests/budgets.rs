@@ -561,3 +561,147 @@ fn scenario_performance_budgets_shot_quality_filled_within_budget() {
     assert!(r.scored > 0 && r.skipped == 0);
     budget("shot-quality-fill", s, "s", 60.0);
 }
+
+/// `drive-summary` (ADR-0143): every source's summary on 1M files in three sources on three drives (400,000,
+/// 400,000 and 200,000 files; half of the second and all of the third are byte-identical copies of files of the
+/// first), 100,000 duplicate groups across sources and a ledger of 100,000 verified library copies. Measured: the
+/// catalog part (`drive_summary_from`: files, groups, ledger, dispositions and the summary), with the library
+/// copies taken as present; the application adds one stat per library copy. Median of 3.
+#[test]
+fn scenario_performance_budgets_drive_summary_within_budget() {
+    use ps_catalog::NewSource;
+    use ps_catalog::groups::{GroupChanges, GroupRow, MemberEdge, MemberRow};
+    use ps_model::{ContentId, ExportProfile, LedgerEntry, LedgerKind, LedgerState};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib = Library::open(tmp.path()).expect("open");
+    let cat = lib.catalog().expect("catalog").clone();
+    let source = |root: &str, volume: &str| {
+        cat.writer()
+            .add_source(NewSource {
+                root: root.as_bytes().to_vec(),
+                volume_uuid: Some(volume.into()),
+                fingerprint: Some(vec![1]),
+                ..NewSource::default()
+            })
+            .expect("add source")
+    };
+    let (a, b, c) = (
+        source("/mnt/a", "vol-a"),
+        source("/mnt/b", "vol-b"),
+        source("/mnt/c", "vol-c"),
+    );
+    let rows = rows();
+    let unit = rows / 5;
+    write_rows(&cat, a, 0..2 * unit, 2, full_row);
+    write_rows(&cat, b, unit..3 * unit, 2, full_row);
+    write_rows(&cat, c, 0..unit, 2, full_row);
+    // Groups: a file of the first source with its copy on the third, for the first 100,000 contents held twice.
+    let mut by_content: std::collections::HashMap<[u8; 32], Vec<FileId>> =
+        std::collections::HashMap::new();
+    cat.read()
+        .for_each_content(|file, digest| by_content.entry(*digest).or_default().push(file))
+        .expect("contents");
+    let mut pairs: Vec<Vec<FileId>> = (0..unit)
+        .filter_map(|i| by_content.get(&digest_of(i)).cloned())
+        .filter(|v| v.len() == 2)
+        .collect();
+    pairs.truncate((rows / 10) as usize);
+    let group_rows: Vec<GroupRow> = pairs
+        .iter()
+        .map(|files| GroupRow {
+            id: files[0],
+            keeper: files[0],
+            display: files[0],
+            keeper_set: vec![files[0]],
+            reasons: serde_json::json!([]),
+            reclaimable_bytes: 1_000,
+            digest: [0; 32],
+            members: files
+                .iter()
+                .enumerate()
+                .map(|(rank, f)| MemberRow {
+                    file: *f,
+                    rank: rank as u32,
+                    edge: if rank == 0 {
+                        MemberEdge::Keeper
+                    } else {
+                        MemberEdge::Exact
+                    },
+                    via: (rank > 0).then_some(files[0]),
+                    phash_distance: None,
+                    dhash_distance: None,
+                    in_keeper_set: rank == 0,
+                })
+                .collect(),
+            reviewed_at_ms: None,
+        })
+        .collect();
+    let grouped = group_rows.len() as u64;
+    cat.writer()
+        .apply_groups(GroupChanges {
+            clear: true,
+            groups: group_rows,
+            ..GroupChanges::default()
+        })
+        .expect("groups");
+    cat.writer().flush().expect("flush");
+    // A ledger of verified copies of the contents only the second source holds.
+    let library = tmp.path().join("Library");
+    let ledger: Vec<LedgerEntry> = (2 * unit..3 * unit)
+        .filter_map(|i| {
+            let file = *by_content.get(&digest_of(i))?.first()?;
+            Some(LedgerEntry {
+                content: ContentId::full(digest_of(i)),
+                full_hash: Some(digest_of(i)),
+                file,
+                library_rel_path: rel(&format!("2020/IMG_{i:07}.JPG")),
+                size: 1,
+                state: LedgerState::Done,
+                profile: ExportProfile::ApplePhotos,
+                at_ms: 1,
+                library_mtime_ns: None,
+                kind: LedgerKind::File,
+            })
+        })
+        .collect();
+    let checks: std::collections::HashMap<_, _> = ledger
+        .iter()
+        .map(|e| (e.library_rel_path.clone(), ps_export::CopyCheck::Ok))
+        .collect();
+    let svc = lib.scan().expect("service");
+    let mut times = Vec::new();
+    let mut report = None;
+    for _ in 0..3 {
+        let t = Instant::now();
+        let r = svc
+            .exports()
+            .drive_summary_from(Some(&library), &ledger, &checks, None)
+            .expect("summary");
+        times.push(t.elapsed());
+        report = Some(r);
+    }
+    let report = report.expect("report");
+    println!(
+        "drive-summary runs: {times:?}; {grouped} groups, {} ledger rows",
+        ledger.len()
+    );
+    assert_eq!(report.drives.len(), 3);
+    let of = |id| &report.row(id).expect("row").summary;
+    // Every photo of the third source is on the first; the second's own half is in the library.
+    assert_eq!(of(c).only_here.count, 0, "{:?}", of(c));
+    assert!(of(c).photos.count > 0);
+    assert_eq!(of(c).on_other_sources_only.count, of(c).photos.count);
+    assert!(
+        of(b).in_library.count > 0 && of(b).only_here.count == 0,
+        "{:?}",
+        of(b)
+    );
+    assert!(of(a).only_here.count == 0 && of(a).on_other_sources_only.count > 0);
+    times.sort();
+    budget(
+        "drive-summary",
+        times[times.len() / 2].as_secs_f64(),
+        "s",
+        5.0,
+    );
+}

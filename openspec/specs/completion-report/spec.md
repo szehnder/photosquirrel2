@@ -114,3 +114,21 @@ A member of a stacked group that is not its stack's pick SHALL be not picked whe
 #### Scenario: Not picked shots are exported by a full export
 - **WHEN** the small corpus was exported with best of only and then with everything
 - **THEN** no file is not picked, and every shot that was not picked is exported or covered
+
+### Requirement: Copies read in place of an offline keeper are accounted for by content
+After an export read a byte-identical copy in place of an offline keeper, the keeper SHALL be exported and the copy read SHALL be covered, both with the library path, whatever file the ledger names; the offline source SHALL count the keeper as accounted for. A cleanup plan SHALL treat the copy read like any covered file.
+
+#### Scenario: Keeper and the copy read are both accounted for
+- **WHEN** an export read an identical online copy for an offline keeper and dispositions are derived
+- **THEN** the keeper is exported and the copy read is covered, both with the library path of that copy, and a resized member of the group is covered too
+
+#### Scenario: Cleanup after an export from a copy
+- **WHEN** two scanned sources hold the same photo, the keeper's source goes away, the export reads the copy on the other source and a cleanup of that source is planned and run
+- **THEN** the report counts no pending file, the plan lists the copy read, the run moves it into quarantine after re-hashing it against the library copy, and the library copy still has the keeper's bytes
+
+### Requirement: The drive summary agrees with the report
+The drive summary's library figures SHALL be derived by the same rules as the completion report for the same library: per source, its photos in the library with their own bytes are the report's exported files, those in the library through their group's best copy are its covered files, its excluded clutter is the report's excluded files, and its photos outside the library are the report's pending files, each photo counted once.
+
+#### Scenario: Drive summary agrees with the report
+- **WHEN** a catalog with exported, covered, excluded and pending files on two sources is reported and summarized
+- **THEN** every source's summary figures equal the report's counts for it, and both name the same library

@@ -38,7 +38,10 @@ and copies those best copies into one clean library folder ready for Apple Photo
 - **Scans large collections quickly and remembers them.** Hundreds of thousands of files across SSDs, hard
   drives and network shares. A rescan only looks at what changed; an interrupted scan resumes where it stopped;
   pause and cancel take effect at once. Scanning can pause by itself while a laptop runs on battery. SD cards and
-  USB sticks (FAT, exFAT) rescan just as quickly after they are unplugged and inserted again.
+  USB sticks (FAT, exFAT) rescan just as quickly after they are unplugged and inserted again. Folders added from
+  the same drive are read one after the other, so a hard disk is never asked to read two of them at once. A file
+  whose exact bytes were already analysed on another drive (a backup of a backup) is read and compared but not
+  decoded again, so a second copy of a collection scans several times faster than the first.
 - **Finds the same image at any size.** Exact duplicates by content hash, plus thumbnails, resized and recompressed
   versions by perceptual hash. Burst shots and near-identical frames are only *suggested*, never
   merged for you.
@@ -56,6 +59,10 @@ and copies those best copies into one clean library folder ready for Apple Photo
 - **Copies a clean library.** Folders by date, presets for Apple Photos, Google Photos and Lightroom, optional XMP
   sidecars. A completion report accounts for every file found: exported, covered by a better copy, excluded,
   pending, unreadable or missing.
+- **Tells you what is only on a drive.** For every folder or drive you added, before any export: how many photos
+  exist nowhere else, how many are also on which other drive (connected or not) and how many are already in the
+  library. It says "safe to wipe" only when every photo on the drive has a verified copy in the library. See
+  [Is this drive safe to wipe?](#is-this-drive-safe-to-wipe).
 - **Optional AI descriptions, local first.** See [AI insights](#ai-insights-optional).
 - **Optional, reversible cleanup.** Move the files of a drive that are already safe in your library into a
   quarantine folder on that drive, and undo it whenever you like. See [Freeing up space](#freeing-up-space-optional).
@@ -248,6 +255,27 @@ drive at another mount point later.
   you switch back to its window while a folder is offline, at most every 10 seconds, and never on a timer. A share
   that does not answer within 5 seconds counts as offline. Nothing is scanned by this; scan the folder when you
   like. `photosquirrel-cli sources` re-checks on every call.
+- **Another drive at the same place is not your source.** PhotoSquirrel records which volume a folder is on (on
+  macOS, Windows and Linux) and shows its label. When a different drive is mounted where a source was
+  (`/Volumes/Untitled`, `E:`), the source stays offline, its row says "Another drive is at this path", nothing of
+  that drive is scanned and none of the source's photos is marked missing. Plug the right drive in, or use
+  **Re-link…** if it now mounts somewhere else. An offline row says when its drive was last seen. A folder added
+  with an older version records its volume at its next scan.
+- **A folder that cannot be read changes nothing.** When a rescan cannot open a folder (permissions, a flaky cable
+  or share), the photos catalogued under it are left as they are: not marked missing, and their duplicate groups
+  and best copies stay. The scan summary (and `scan --json`, under each source's `unread`) names those folders.
+  Scan again once they can be read; what is really gone is marked missing then. A scan that could not compare a
+  source with the catalog, or could not write its results, ends as incomplete with the reason, and
+  `scan --resume` (or **Resume**) finishes it.
+- **Exporting while a drive is unplugged.** When the best copy of a photo is on a drive that is not connected and
+  the very same file (byte for byte) is on one that is, the export reads that copy. The library gets the same
+  file under the same name, in the same dated folder; the best copy stays the best copy, and exporting again after
+  the drive is back copies nothing. The plan says how many files are read this way, and
+  `export dry-run` names each one (`instead_of` in `--json`). A photo whose only identical copies are all on
+  unplugged drives waits, and the plan names the drives to connect by their label. A resized or re-saved copy is
+  never exported in the best copy's place, a RAW+JPEG pair or Live Photo is exported whole or not at all, and
+  videos over 256 MB always wait for their own drive. Duplicates marks copies and best copies that are on a drive
+  that is not connected.
 
 ## Command line
 
@@ -257,6 +285,7 @@ to any command for machine-readable output.
 ```sh
 photosquirrel-cli sources add /Volumes/Backup         # add a source (instant, read-only; not scanned yet)
 photosquirrel-cli scan                                # scan; Ctrl-C cancels, `scan --resume` continues
+photosquirrel-cli sources summary                     # per drive: what is only there, and is it safe to wipe
 photosquirrel-cli groups list                         # duplicate groups and the space they take
 photosquirrel-cli groups list --pets --unreviewed     # only groups the AI saw pets in, not reviewed yet
 photosquirrel-cli groups suggestions                  # similar shots, each with why it was kept apart
@@ -440,6 +469,32 @@ lacks, a damaged clip) shows "poster frame failed" with ffmpeg's error and is no
 again** in the "Why no preview?" dialog (or `previews fill --reason poster_failed`) runs ffmpeg once more on each
 such video, for example after updating ffmpeg. A call that times out, or whose drive is unplugged during it, leaves
 the video waiting for the next run; an ffmpeg that cannot be started counts as no ffmpeg.
+
+## Is this drive safe to wipe?
+
+Under every source, the Sources view says in one line where its photos stand, and **Details** opens the numbers.
+`photosquirrel-cli sources summary` prints the same (`--json` for scripts). It needs no export and reads nothing
+from the drive: it is worked out from what the last scan found, so it also answers for a drive that is not
+connected, and it is as old as that scan.
+
+- **Only on this drive**: photos that are neither in your library nor, byte for byte, on another drive. *Show the N
+  photos only on this drive* opens them in the Library.
+- **Also on another drive**: per drive, how many photos it holds with exactly the same bytes, and how many of those
+  are not in the library yet.
+- **In the library**: photos an export copied and verified, or whose best copy it did, and whose library file is
+  still there.
+
+What counts as "the same photo" here is deliberately strict: **the same bytes**. A resized or re-saved version on
+another drive is not a copy of an original, so the original still counts as only on this drive (the details say how
+many have such another version, and for how many it is the better one). Another folder of the same drive is not
+"another drive". Videos over 256 MB are never counted as copies of each other. Caches, icons and files you excluded
+are counted separately and never hold a drive back.
+
+PhotoSquirrel says **"Safe to wipe"** only when every photo on the drive has a verified copy in the library, a scan
+of it has finished and no file is unexamined or unreadable. If instead every photo is in the library *or* on other
+drives, it says so in other words, names those drives and adds "safe to wipe only while those copies are kept".
+Otherwise it says what stands against it. It never wipes or deletes anything itself; to re-check the library's
+copies bit by bit first, use Verify in Reports (`photosquirrel-cli report --verify`).
 
 ## Freeing up space (optional)
 

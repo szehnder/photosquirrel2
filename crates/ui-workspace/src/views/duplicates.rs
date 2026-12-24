@@ -1343,6 +1343,30 @@ pub fn group_composition(d: &ReviewDetail) -> Vec<(String, String)> {
     rows
 }
 
+/// What a copy on an offline source says (ADR-0140): on its member card "Offline · “Backup 2014”", on the keeper
+/// tile "Offline · connect “Backup 2014”". The drive is the volume's label, else the source's name.
+pub fn offline_text(card: &MemberCard, keeper_tile: bool) -> String {
+    let drive = card.drive();
+    match (keeper_tile, drive.is_empty()) {
+        (_, true) => "Offline".to_owned(),
+        (true, false) => format!("Offline · connect “{drive}”"),
+        (false, false) => format!("Offline · “{drive}”"),
+    }
+}
+
+/// The chip of a copy whose source is offline.
+fn offline_chip(id: String, text: String, cx: &App) -> AnyElement {
+    let colors = *ui_theme::colors(cx);
+    let fg = colors.tone_text(colors.warning);
+    crate::views::review_kit::chip_frame(fg, ui_theme::Colors::chip_bg(colors.warning), cx)
+        .id(SharedString::from(id))
+        .test_support()
+        .aria_label(SharedString::from(text.clone()))
+        .child(crate::views::review_kit::chip_label(text))
+        .child(crate::views::review_kit::chip_icon(IconName::WifiOff, fg))
+        .into_any_element()
+}
+
 /// The member's join badge and its tooltip: "Keeper", "Exact copy of the keeper", "Resized copy of #2", ...,
 /// short enough for a card at the default font size, with the full wording in the tooltip.
 pub fn edge_label(d: &ReviewDetail, m: &GroupMember) -> (String, String) {
@@ -2336,6 +2360,14 @@ impl DuplicatesView {
                     .p(Tokens::space(3.0))
                     .gap(Tokens::space(2.0))
                     .child(edge_chip(d, m, n, cx))
+                    // A copy on a drive that is not connected says so (ADR-0140).
+                    .when_some(card.filter(|c| c.offline), |e, c| {
+                        e.child(offline_chip(
+                            format!("duplicates-offline-{n}"),
+                            offline_text(c, false),
+                            cx,
+                        ))
+                    })
                     .child(
                         v_flex()
                             .min_w_0()
@@ -2663,6 +2695,14 @@ impl DuplicatesView {
                             colors.accent,
                             cx,
                         )
+                    })
+                    // The keeper is on a drive that is not connected: say which one to connect (ADR-0140).
+                    .when_some(d.card(d.group.keeper).filter(|c| c.offline), |e, c| {
+                        e.child(offline_chip(
+                            "duplicates-keeper-offline".to_owned(),
+                            offline_text(c, true),
+                            cx,
+                        ))
                     })
                     .when(d.is_pair(), |e| {
                         e.child(chip(

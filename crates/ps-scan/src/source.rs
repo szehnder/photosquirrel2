@@ -41,6 +41,47 @@ pub struct VolumeInfo {
     /// Whether the filesystem keeps file ids across mounts (ADR-0112), from [`SourceFs::probe_ids`]; `None`: not
     /// probed.
     pub ids: Option<IdStability>,
+    /// The volume's label ("EOS_DIGITAL", "Backup 2014"), when it has one (ADR-0139).
+    pub label: Option<String>,
+}
+
+/// A label as a hint part: `%`, `;` and control characters percent-encoded, so the hint still splits at `;`.
+fn encode_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c == '%' || c == ';' || c.is_control() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn decode_label(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl VolumeInfo {
@@ -52,11 +93,31 @@ impl VolumeInfo {
             self.fs_type.as_deref().unwrap_or("?"),
             self.device.as_deref().unwrap_or("?")
         );
+        if let Some(label) = self.label.as_deref().filter(|l| !l.is_empty()) {
+            h.push_str(";label=");
+            h.push_str(&encode_label(label));
+        }
         if let Some(ids) = self.ids {
             h.push_str(";ids=");
             h.push_str(ids.as_str());
         }
         h
+    }
+
+    /// The volume label recorded in a stored `device_hint` (ADR-0139).
+    pub fn label_from_hint(hint: &str) -> Option<String> {
+        hint.split(';')
+            .find_map(|p| p.strip_prefix("label="))
+            .map(decode_label)
+            .filter(|l| !l.is_empty())
+    }
+
+    /// When the source's root was last found online (Unix ms), from a stored `device_hint` (ADR-0139;
+    /// `ps_catalog::Command::SetSourceSeen` writes it).
+    pub fn seen_from_hint(hint: &str) -> Option<i64> {
+        hint.split(';')
+            .find_map(|p| p.strip_prefix("seen="))
+            .and_then(|s| s.parse().ok())
     }
 
     /// Whether a stored `device_hint` says the filesystem keeps file ids (`None`: a hint from before ADR-0112).
@@ -86,9 +147,15 @@ impl VolumeInfo {
     }
 }
 
-/// Identify the volume of `path`.
+/// Identify the volume of `path`: Linux from the mount table and `/dev/disk`, macOS and Windows by system calls
+/// (ADR-0139). Opens no file of the volume.
 pub fn volume_info(path: &Path) -> VolumeInfo {
     imp::volume_info(path)
+}
+
+/// Only the volume's UUID: what a root check compares (ADR-0136), without the device-class lookup.
+pub fn volume_uuid(path: &Path) -> Option<String> {
+    imp::volume_uuid(path)
 }
 
 /// What identifying a Linux volume reads, injectable for tests: the mount table, a device node's `st_rdev`,
@@ -102,6 +169,34 @@ pub trait VolumeIo {
     fn rotational(&self, major: u64, minor: u64) -> Option<String>;
     /// `(uuid, st_rdev)` of every `/dev/disk/by-uuid` link.
     fn uuid_links(&self) -> Vec<(String, u64)>;
+    /// The label of the block device `rdev` (`/dev/disk/by-label`), when it has one.
+    fn label(&self, _rdev: u64) -> Option<String> {
+        None
+    }
+}
+
+/// A `/dev/disk/by-label` link name as the label it stands for: udev writes unsafe bytes as `\xNN`.
+pub fn unescape_udev(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'x'))
+            .then(|| name.get(i + 2..i + 4))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 const NETWORK_FS: &[&str] = &[
@@ -157,6 +252,7 @@ pub fn identify_volume(path: &Path, dev: u64, io: &dyn VolumeIo) -> VolumeInfo {
         .uuid_links()
         .into_iter()
         .find_map(|(uuid, rdev)| (rdev == block).then_some(uuid));
+    info.label = io.label(block);
     info
 }
 
@@ -171,6 +267,10 @@ mod imp {
         };
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         identify_volume(&path, meta.dev(), &RealIo)
+    }
+
+    pub fn volume_uuid(path: &Path) -> Option<String> {
+        volume_info(path).uuid
     }
 
     struct RealIo;
@@ -208,17 +308,37 @@ mod imp {
                 })
                 .collect()
         }
+
+        fn label(&self, rdev: u64) -> Option<String> {
+            std::fs::read_dir("/dev/disk/by-label")
+                .ok()?
+                .flatten()
+                .find(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.rdev() == rdev))
+                .map(|e| unescape_udev(&e.file_name().to_string_lossy()))
+        }
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[path = "volume_macos.rs"]
+mod imp;
+
+#[cfg(windows)]
+#[path = "volume_windows.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod imp {
     use super::*;
 
-    /// macOS (`diskutil`) and Windows (`GetVolumeInformationW`) identity are not implemented yet: the
-    /// fingerprint alone identifies the source, and the lane controller corrects the unknown device class.
+    /// Other systems: the fingerprint alone identifies the source, and the lane controller corrects the unknown
+    /// device class.
     pub fn volume_info(_path: &Path) -> VolumeInfo {
         VolumeInfo::default()
+    }
+
+    pub fn volume_uuid(_path: &Path) -> Option<String> {
+        None
     }
 }
 
@@ -513,6 +633,77 @@ mod tests {
             VolumeInfo::hint_with_ids("Synthetic library", IdStability::Stable),
             None
         );
+    }
+
+    #[test]
+    fn scenario_sources_label_with_separators_survives_storage() {
+        let v = VolumeInfo {
+            fs_type: Some("exfat".into()),
+            device: Some("/dev/disk4s1".into()),
+            class: DeviceClass::Rotational,
+            ids: Some(IdStability::Unstable),
+            label: Some("50% off; a=b \u{1}é".into()),
+            ..VolumeInfo::default()
+        };
+        let h = v.hint();
+        assert_eq!(
+            h.matches(';').count(),
+            4,
+            "the label adds no separator: {h}"
+        );
+        assert_eq!(VolumeInfo::label_from_hint(&h), v.label);
+        assert_eq!(
+            VolumeInfo::class_from_hint(&h),
+            Some(DeviceClass::Rotational)
+        );
+        assert_eq!(VolumeInfo::ids_from_hint(&h), Some(IdStability::Unstable));
+        // The catalog writer's last-seen edit and the ids edit keep it.
+        let seen = ps_catalog::hint_with_seen(&h, 1_700_000_000_000).expect("ours");
+        assert_eq!(VolumeInfo::seen_from_hint(&seen), Some(1_700_000_000_000));
+        let ids = VolumeInfo::hint_with_ids(&seen, IdStability::Stable).expect("ours");
+        assert_eq!(VolumeInfo::label_from_hint(&ids), v.label);
+        assert_eq!(VolumeInfo::seen_from_hint(&ids), Some(1_700_000_000_000));
+        assert_eq!(VolumeInfo::ids_from_hint(&ids), Some(IdStability::Stable));
+        // No label, an empty one and a hint from before ADR-0139 read as none.
+        assert_eq!(
+            VolumeInfo::label_from_hint("class=unknown;fs=?;dev=?"),
+            None
+        );
+        assert_eq!(VolumeInfo::seen_from_hint("class=unknown;fs=?;dev=?"), None);
+        let none = VolumeInfo {
+            label: Some(String::new()),
+            ..VolumeInfo::default()
+        };
+        assert!(!none.hint().contains("label="));
+    }
+
+    #[test]
+    fn linux_label_escapes_are_decoded() {
+        assert_eq!(unescape_udev("EOS_DIGITAL"), "EOS_DIGITAL");
+        assert_eq!(unescape_udev("My\\x20Photos\\x2f2014"), "My Photos/2014");
+        assert_eq!(unescape_udev("odd\\xzz\\x4"), "odd\\xzz\\x4");
+    }
+
+    /// The workspace is on a local disk: macOS and Windows identify its volume (ADR-0139).
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn scenario_sources_volume_of_a_folder_identified_on_macos_and_windows() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let v = volume_info(dir);
+        assert!(v.uuid.is_some(), "{v:?}");
+        assert!(v.fs_type.is_some(), "{v:?}");
+        assert!(v.device.is_some(), "{v:?}");
+        assert_ne!(v.class, DeviceClass::Network, "{v:?}");
+        // The same answer again, by the full lookup and by the root check's.
+        assert_eq!(volume_info(dir), v);
+        assert_eq!(volume_uuid(dir), v.uuid);
+        assert_eq!(VolumeInfo::class_from_hint(&v.hint()), Some(v.class));
+        assert_eq!(VolumeInfo::label_from_hint(&v.hint()), v.label);
+        // A folder that is not there has no volume (Windows answers for the drive the path names; the root check
+        // looks for the folder first).
+        #[cfg(target_os = "macos")]
+        assert_eq!(volume_uuid(&dir.join("no-such-folder-here")), None);
+        eprintln!("workspace volume: {v:?}");
     }
 
     /// This machine's target directory is on a filesystem that keeps file ids (ext4, btrfs, APFS); Windows records

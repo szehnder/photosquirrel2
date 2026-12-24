@@ -85,6 +85,11 @@ pub struct WalkOutput {
     pub other_skipped: u64,
     /// Folders or entries that could not be listed or stat-ed.
     pub errors: Vec<(String, String)>,
+    /// What the walk does not know: the folders it could not list and the entries it could not stat (an entry may
+    /// be a folder, so everything under it is unknown too). The diff leaves the catalog rows at or under them alone.
+    pub unread: Vec<RelPath>,
+    /// The listing of the root itself was cut short: nothing of the source is known to be gone.
+    pub unread_root: bool,
     /// Export libraries found inside the source and not walked (relative paths).
     pub libraries_skipped: Vec<String>,
     /// Hidden folders (names starting with `.`) not walked because [`WalkOptions::include_hidden`] is off.
@@ -164,6 +169,7 @@ pub fn walk(
                         .unwrap_or_default(),
                     e.to_string(),
                 ));
+                out.unread.extend(rel);
                 continue;
             }
         };
@@ -187,6 +193,20 @@ pub fn walk(
         let mut subdirs = Vec::new();
         for e in entries {
             let Some(name_rel) = RelPath::from_path(Path::new(&e.name)) else {
+                // The listing itself failed part-way (no name to go with the error): the rest of this folder was
+                // not seen.
+                if let Some(err) = e.error {
+                    out.errors.push((
+                        rel.as_ref()
+                            .map(|r| r.display().into_owned())
+                            .unwrap_or_default(),
+                        err.to_string(),
+                    ));
+                    match &rel {
+                        Some(r) => out.unread.push(r.clone()),
+                        None => out.unread_root = true,
+                    }
+                }
                 continue;
             };
             let child = match &rel {
@@ -196,6 +216,7 @@ pub fn walk(
             if let Some(err) = e.error {
                 out.errors
                     .push((child.display().into_owned(), err.to_string()));
+                out.unread.push(child);
                 continue;
             }
             match e.kind {

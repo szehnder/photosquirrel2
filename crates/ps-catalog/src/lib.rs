@@ -44,11 +44,11 @@ pub use model::{
     MetaReread, NewSource, ProbeResult, Reclassification, Redate, Results, RunRecord, SourceRecord,
 };
 pub use previews::WaitingRule;
-pub use read::{PAGE_SIZE, Readers, SourceMeasureRows};
+pub use read::{AnalysisDonor, PAGE_SIZE, Readers, SourceMeasureRows};
 pub use stores::{AiCounts, AiItemState, AiQueueRow, AiResultRow, AiRunState, LibraryRecord};
 pub use thumbs::{THUMBS_FILE, ThumbStore};
 pub use wal::{WalCheckpoint, WalShrink};
-pub use writer::{Command, Writer, WriterConfig, WriterStats};
+pub use writer::{Command, Writer, WriterConfig, WriterStats, hint_with_seen};
 
 /// File name of the catalog inside the data directory.
 pub const CATALOG_FILE: &str = "catalog.db";

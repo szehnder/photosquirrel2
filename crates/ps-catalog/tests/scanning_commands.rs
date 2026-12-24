@@ -296,3 +296,54 @@ fn class_facts_are_stored_and_reclassify_keeps_other_results() {
         None
     );
 }
+
+/// ADR-0139: the last-seen time is a part of the stored hint, edited where the hint is stored.
+#[test]
+fn set_source_seen_keeps_the_other_hint_parts() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cat = Catalog::open(tmp.path()).expect("open");
+    let src = add_source(&cat, "/mnt/a");
+    let other = add_source(&cat, "/mnt/b");
+    let w = cat.writer();
+    let hint = |id| {
+        cat.read()
+            .sources()
+            .expect("sources")
+            .into_iter()
+            .find(|s| s.id == id)
+            .expect("source")
+            .device_hint
+    };
+    let set = |id, h: &str| {
+        w.submit(Command::SetDeviceHint {
+            source: id,
+            device_hint: h.into(),
+        })
+        .expect("w");
+    };
+    set(
+        src,
+        "class=rotational;fs=exfat;dev=/dev/disk4s1;label=A%3BB;ids=unstable",
+    );
+    set(other, "Synthetic library");
+    for at_ms in [10, 20] {
+        w.submit(Command::SetSourceSeen { source: src, at_ms })
+            .expect("w");
+        w.submit(Command::SetSourceSeen {
+            source: other,
+            at_ms,
+        })
+        .expect("w");
+    }
+    w.flush().expect("flush");
+    assert_eq!(
+        hint(src).as_deref(),
+        Some("class=rotational;fs=exfat;dev=/dev/disk4s1;label=A%3BB;ids=unstable;seen=20")
+    );
+    assert_eq!(
+        hint(other).as_deref(),
+        Some("Synthetic library"),
+        "not ours"
+    );
+    assert_eq!(ps_catalog::hint_with_seen("", 1), None);
+}

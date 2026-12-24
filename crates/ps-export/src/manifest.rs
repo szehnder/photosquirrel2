@@ -53,6 +53,11 @@ pub struct ManifestRecord {
     /// Absent for every other copy and in records written before this field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub better_copy_of: Vec<String>,
+    /// The bytes were read from `source_path`, a byte-identical copy, in place of this keeper file whose
+    /// source was offline (ADR-0140). Absent for every other copy and in records written before this field
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<String>,
 }
 
 /// An open manifest for appending.

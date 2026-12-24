@@ -28,6 +28,69 @@ struct PlannedFileOut {
     date: Option<String>,
     /// `second`, `day` or `month` (ADR-0069).
     precision: ps_model::DatePrecision,
+    /// `file` and `source_path` are a byte-identical copy read in place of this keeper, whose source is offline
+    /// (ADR-0140).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instead_of: Option<ps_export::InsteadOf>,
+}
+
+/// A drive to connect and the unavailable files it would make readable (ADR-0140).
+#[derive(Serialize)]
+struct DriveOut {
+    source: SourceId,
+    name: String,
+    volume_label: Option<String>,
+    files: u64,
+}
+
+fn drives_out(plan: &Plan) -> Vec<DriveOut> {
+    plan.drives_to_connect()
+        .into_iter()
+        .map(|(d, files)| DriveOut {
+            source: d.source,
+            name: d.name,
+            volume_label: d.volume_label,
+            files,
+        })
+        .collect()
+}
+
+/// `"Backup 2014" (drive-b) (12 files), drive-c (1 file)`.
+fn drives_text(drives: &[DriveOut]) -> String {
+    drives
+        .iter()
+        .map(|d| {
+            let drive = ps_export::DriveRef {
+                source: d.source,
+                name: d.name.clone(),
+                volume_label: d.volume_label.clone(),
+            };
+            let files = if d.files == 1 { "file" } else { "files" };
+            format!("{} ({} {files})", drive.display(), d.files)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The lines about offline keepers: what is read from an identical copy, and what to connect for the rest.
+fn print_offline(substituted: u64, drives: &[DriveOut]) {
+    if substituted > 0 {
+        let (files, are, keepers) = if substituted == 1 {
+            ("file", "is", "its keeper's source is")
+        } else {
+            ("files", "are", "their keepers' sources are")
+        };
+        println!(
+            "{substituted} {files} {are} read from a byte-identical copy because {keepers} offline \
+             (the library copy is the same)"
+        );
+    }
+    if !drives.is_empty() {
+        println!(
+            "connect to export the rest: {} (any drive holding an identical copy will do)",
+            drives_text(drives)
+        );
+    }
 }
 
 #[derive(Serialize)]
@@ -43,6 +106,8 @@ struct DryRunOut<'a> {
     warning_texts: Vec<String>,
     files: Vec<PlannedFileOut>,
     unavailable: &'a [ps_export::Unavailable],
+    /// The drives that would make the unavailable files readable (ADR-0140).
+    drives_to_connect: Vec<DriveOut>,
     /// Library copies changed by another application since the export (not copied again, ADR-0046).
     modified: &'a [ps_export::ModifiedInLibrary],
     /// Groups already in the library through an earlier copy whose keeper changed since (ADR-0092).
@@ -107,9 +172,11 @@ fn plan_out(plan: &Plan) -> DryRunOut<'_> {
                 date_source: f.date_origin.describe(),
                 date: f.capture.map(|t| f.date_precision.iso(&t)),
                 precision: f.date_precision,
+                instead_of: f.instead_of.clone(),
             })
             .collect(),
         unavailable: &plan.unavailable,
+        drives_to_connect: drives_out(plan),
         modified: &plan.modified,
         better_copies: better_out(&plan.better_copies),
     }
@@ -204,6 +271,7 @@ fn print_totals(o: &DryRunOut<'_>) {
             o.totals.filed_under_earlier_rules
         );
     }
+    print_offline(o.totals.substituted, &o.drives_to_connect);
     for w in &o.warning_texts {
         println!("warning: {w}");
     }
@@ -242,8 +310,20 @@ pub fn dry_run(ctx: &Ctx, library: &Path, settings: ProfileSettings) -> Result<(
     let out = plan_out(&plan);
     emit(ctx.json, "export dry-run", &out, |o| {
         for f in o.files.iter().take(200) {
+            // "…; identical copy of /Volumes/B/IMG_1.JPG, whose source "Backup 2014" (drive-b) is offline".
+            let instead = f
+                .instead_of
+                .as_ref()
+                .map(|k| {
+                    format!(
+                        "; identical copy of {}, whose source {} is offline",
+                        k.source_path.display(),
+                        k.drive().display()
+                    )
+                })
+                .unwrap_or_default();
             println!(
-                "{} {} -> {} (date: {})",
+                "{} {} -> {} (date: {}{instead})",
                 match f.action {
                     ps_export::PlannedAction::Copy => "copy",
                     ps_export::PlannedAction::Adopt => "adopt",
@@ -276,6 +356,8 @@ struct RunOut<'a> {
     cancelled: bool,
     /// Groups already in the library through an earlier copy (ADR-0092); copied beside it with `--upgrade`.
     better_copies: Vec<BetterCopyOut>,
+    /// The drives that would make the files left unavailable readable (ADR-0140).
+    drives_to_connect: Vec<DriveOut>,
 }
 
 /// `export run` without `--yes`: show the plan, copy nothing, and say how to confirm.
@@ -333,6 +415,7 @@ pub fn run(ctx: &Ctx, library: &Path, settings: ProfileSettings, threads: usize)
         elapsed_ms: report.elapsed.as_millis() as u64,
         cancelled: interrupted,
         better_copies: better_out(&plan.better_copies),
+        drives_to_connect: drives_out(&plan),
     };
     emit(ctx.json, "export run", &out, |o| {
         println!(
@@ -354,6 +437,7 @@ pub fn run(ctx: &Ctx, library: &Path, settings: ProfileSettings, threads: usize)
                 f.target, f.error
             );
         }
+        print_offline(o.planned.substituted, &o.drives_to_connect);
         print_better_copies(&o.better_copies, settings.upgrade);
         if let Some(s) = &o.stopped {
             println!("stopped: {s}; re-run to resume");

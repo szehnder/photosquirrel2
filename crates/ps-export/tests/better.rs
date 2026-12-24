@@ -34,6 +34,7 @@ fn copy_ref(f: &KeeperFile) -> CopyRef {
         source: f.source,
         rel_path: f.rel_path.clone(),
         content: Some(f.content),
+        read_from: None,
     }
 }
 

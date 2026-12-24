@@ -130,6 +130,149 @@ fn scenario_cli_data_dir_override() {
 
 /// `sources list --json` shows whether the source's filesystem keeps file ids (ADR-0112): recorded when the source is
 /// added, read back from its device hint.
+/// ADR-0139: the label and the last-seen time are in the list, and another drive at the root is said.
+#[test]
+fn sources_list_json_reports_label_and_last_seen() {
+    let data = tempfile::tempdir().unwrap();
+    ok(
+        data.path(),
+        &["sources", "add", corpus().join("drive-a").to_str().unwrap()],
+    );
+    let list = json(&ok(data.path(), &["--json", "sources", "list"]));
+    let s = &list["data"][0];
+    assert!(s["last_seen_ms"].as_i64().is_some_and(|t| t > 0), "{list}");
+    assert!(
+        s["volume_label"].is_string() || s["volume_label"].is_null(),
+        "{list}"
+    );
+    assert_eq!(s["other_volume"], Value::Bool(false), "{list}");
+    let had_uuid = s["volume_uuid"].is_string();
+    // A drive with a label that needs encoding, last seen long ago, and another volume recorded.
+    let c = rusqlite::Connection::open(data.path().join("catalog.db")).unwrap();
+    c.execute(
+        "UPDATE source SET volume_uuid = 'another-drive',
+                device_hint = 'class=rotational;fs=exfat;dev=/dev/disk4s1;label=A%3BB;ids=unstable;seen=1234'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let list = json(&ok(data.path(), &["--json", "sources", "list"]));
+    let s = &list["data"][0];
+    assert_eq!(s["volume_label"], "A;B", "{list}");
+    assert_eq!(
+        s["last_seen_ms"], 1234,
+        "an observer's look records nothing: {list}"
+    );
+    assert_eq!(s["stable_file_ids"], Value::Bool(false), "{list}");
+    // Where the platform identifies the volume, the folder at the root is on another one.
+    if had_uuid {
+        assert_eq!(s["status"], "offline", "{list}");
+        assert_eq!(s["other_volume"], Value::Bool(true), "{list}");
+        let text = String::from_utf8(ok(data.path(), &["sources", "list"]).stdout).unwrap();
+        assert!(text.contains("another drive is mounted at"), "{text}");
+        assert!(text.contains("sources relink 1"), "{text}");
+    }
+}
+
+/// ADR-0143: `sources summary` answers per source from the catalog, as text and as JSON, also while the drives are
+/// not connected; folders of one drive are not "elsewhere" for each other.
+#[test]
+fn scenario_cli_sources_summary_answers_from_the_catalog() {
+    let data = scanned();
+    let all = json(&ok(data.path(), &["--json", "sources", "summary"]));
+    assert_eq!(all["command"], "sources summary", "{all}");
+    assert!(
+        all["data"]["library"].is_null(),
+        "nothing exported yet: {all}"
+    );
+    let drives = all["data"]["drives"].as_array().unwrap().clone();
+    assert_eq!(drives.len(), 3, "{all}");
+    let n = |v: &Value| v["count"].as_u64().unwrap();
+    let had_uuid = json(&ok(data.path(), &["--json", "sources", "list"]))["data"][0]["volume_uuid"]
+        .is_string();
+    for d in &drives {
+        assert!(n(&d["photos"]) > 0, "{d}");
+        assert_eq!(
+            n(&d["photos"]),
+            n(&d["in_library"])
+                + n(&d["best_copy_in_library"])
+                + n(&d["only_here"])
+                + n(&d["on_other_sources_only"]),
+            "every photo is counted once: {d}"
+        );
+        assert_eq!(n(&d["in_library"]), 0, "{d}");
+        assert!(
+            d["headline"]
+                .as_str()
+                .is_some_and(|h| !h.contains("Safe to wipe")),
+            "{d}"
+        );
+        assert!(d["drive"]["root"].is_string(), "{d}");
+        if had_uuid {
+            // The corpus folders are on one volume: copies in each other are not copies elsewhere.
+            assert_eq!(n(&d["on_other_sources_only"]), 0, "{d}");
+            assert_eq!(d["verdict"]["kind"], "not_safe", "{d}");
+            assert!(
+                d["also_on"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a["same_drive"] == true),
+                "{d}"
+            );
+        }
+    }
+    assert!(
+        drives
+            .iter()
+            .any(|d| !d["also_on"].as_array().unwrap().is_empty()),
+        "the corpus has copies across its folders: {all}"
+    );
+    // Three drives, none of them connected: the same question is answered, and copies on other drives count.
+    let c = rusqlite::Connection::open(data.path().join("catalog.db")).unwrap();
+    c.execute(
+        "UPDATE source SET volume_uuid = 'drive-' || id, status = 'offline'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let all = json(&ok(data.path(), &["--json", "sources", "summary"]));
+    let drives = all["data"]["drives"].as_array().unwrap();
+    assert!(
+        drives.iter().any(|d| n(&d["on_other_sources_only"]) > 0),
+        "{all}"
+    );
+    assert!(
+        drives.iter().all(|d| d["also_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["same_drive"] == false)),
+        "{all}"
+    );
+    for d in drives {
+        assert_eq!(
+            n(&d["photos"]),
+            n(&d["only_here"]) + n(&d["on_other_sources_only"]),
+            "{d}"
+        );
+    }
+    // One source, as text.
+    let one = json(&ok(data.path(), &["--json", "sources", "summary", "2"]));
+    assert_eq!(one["data"]["drives"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["data"]["drives"][0]["drive"]["id"], 2, "{one}");
+    let text = String::from_utf8(ok(data.path(), &["sources", "summary", "2"]).stdout).unwrap();
+    assert!(text.starts_with("source 2 "), "{text}");
+    assert!(text.contains("Only on this drive: "), "{text}");
+    assert!(
+        text.contains("Nothing was read from a drive for this"),
+        "{text}"
+    );
+    assert!(!text.contains("source 1 "), "{text}");
+    let unknown = run(data.path(), &["sources", "summary", "99"]);
+    assert_eq!(unknown.status.code(), Some(1));
+}
+
 #[test]
 fn sources_list_shows_stable_file_ids() {
     let data = tempfile::tempdir().unwrap();
@@ -1077,7 +1220,13 @@ fn scenario_cli_summary_explains_heic_without_a_decoder() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(text[at..].contains("(they are still catalogued, de-duplicated and exported)"));
     assert!(text.contains("How to enable HEIC previews:"), "{text}");
-    assert!(text.contains("restart PhotoSquirrel"), "{text}");
+    // The steps are the platform's: macOS decodes HEIC itself, so there the only step is to stop overriding it.
+    let step = if cfg!(target_os = "macos") {
+        "Unset PHOTOSQUIRREL_HEIF_DECODER"
+    } else {
+        "restart PhotoSquirrel"
+    };
+    assert!(text.contains(step), "{text}");
     // JSON: the summary line carries the same count, reason and steps (a rescan keeps them waiting).
     let out = scan(true);
     let summary: Value = out
@@ -1648,4 +1797,223 @@ fn scenario_cli_sources_list_rechecks_every_source() {
     assert_eq!(status(), "offline");
     std::fs::rename(&away, &root).unwrap();
     assert_eq!(status(), "online");
+}
+
+/// A folder that cannot be listed (permissions taken away for real, so Unix only; the engine's own tests inject the
+/// failure on every system): the scan names it, says its photos were left as they are, and marks nothing missing.
+#[cfg(unix)]
+#[test]
+fn scenario_scan_progress_scan_json_names_the_folders_not_read() {
+    use std::os::unix::fs::PermissionsExt;
+    fn chmod(p: &Path, mode: u32) -> std::io::Result<()> {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    }
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = chmod(&self.0, 0o755);
+        }
+    }
+    let photos = tempfile::tempdir().unwrap();
+    for (rel, seed) in [("Trip/a.jpg", 1u64), ("Trip/b.jpg", 2), ("Home/c.jpg", 3)] {
+        let p = photos.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, ps_fixtures::media::jpeg(640, 480, seed, 85)).unwrap();
+    }
+    let data = tempfile::tempdir().unwrap();
+    ok(
+        data.path(),
+        &["sources", "add", photos.path().to_str().unwrap()],
+    );
+    ok(data.path(), &["scan"]);
+    let trip = photos.path().join("Trip");
+    chmod(&trip, 0o000).unwrap();
+    let _restore = Restore(trip.clone());
+    if std::fs::read_dir(&trip).is_ok() {
+        eprintln!("SKIPPED: this user can list a folder without permissions (root)");
+        return;
+    }
+    let out = ok(data.path(), &["--json", "scan"]);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let summary: Value = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["data"]["incomplete_sources"].is_array())
+        .unwrap_or_else(|| panic!("{out}"));
+    let s = &summary["data"];
+    assert_eq!(
+        s["sources"][0]["unread"],
+        serde_json::json!(["Trip"]),
+        "{s}"
+    );
+    assert_eq!(s["sources"][0]["walk_errors"], 1);
+    assert_eq!(s["diff"]["unread"], 2, "{s}");
+    assert_eq!(s["diff"]["missing"], 0, "{s}");
+    // Text: named, and the photos were left as they are.
+    let out = ok(data.path(), &["scan"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains(
+            "1 folder could not be read: the 2 catalogued files under it were left as they are (not marked missing)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("  not read: source 1: Trip"), "{text}");
+    assert!(text.contains("0 missing"), "{text}");
+    // Readable again: nothing is named and nothing is missing.
+    chmod(&trip, 0o755).unwrap();
+    let out = ok(data.path(), &["scan"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!text.contains("could not be read:"), "{text}");
+    assert!(text.contains("3 unchanged, 0 missing"), "{text}");
+}
+
+/// Two scanned drives holding the same photo (and one photo each of their own when `own`); the drive of the
+/// shared photo's keeper is then labelled "Backup 2014" and unplugged. Returns the data folder, the scratch
+/// folder, the keeper's path and the other copy's path.
+fn online_copy_setup(own: bool) -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
+    let data = tempfile::tempdir().unwrap();
+    let drives = tempfile::tempdir().unwrap();
+    let root = drives.path().canonicalize().unwrap();
+    let photo = |seed: u64| {
+        let rgb = ps_fixtures::media::photo_rgb(900, 600, seed);
+        ps_fixtures::media::encode_jpeg(&rgb, 900, 600, 90)
+    };
+    let shared = photo(140);
+    for (d, folder, seed) in [("drive-a", "DCIM", 141), ("drive-b", "Backup", 142)] {
+        std::fs::create_dir_all(root.join(d).join(folder)).unwrap();
+        std::fs::write(root.join(d).join(folder).join("IMG_0140.JPG"), &shared).unwrap();
+        if own {
+            std::fs::write(
+                root.join(d).join(folder).join(format!("IMG_{seed}.JPG")),
+                photo(seed),
+            )
+            .unwrap();
+        }
+        ok(
+            data.path(),
+            &["sources", "add", root.join(d).to_str().unwrap()],
+        );
+    }
+    ok(data.path(), &["scan"]);
+    let lib = data.path().join("Library");
+    let plan = json(&ok(
+        data.path(),
+        &[
+            "--json",
+            "export",
+            "dry-run",
+            "--library",
+            lib.to_str().unwrap(),
+        ],
+    ));
+    let files = plan["data"]["files"].as_array().unwrap();
+    assert_eq!(plan["data"]["totals"]["substituted"], Value::Null, "{plan}");
+    let keeper = files
+        .iter()
+        .map(|f| PathBuf::from(f["source_path"].as_str().unwrap()))
+        .find(|p| p.ends_with("IMG_0140.JPG"))
+        .expect("the shared photo is planned");
+    let (keeper_drive, other) = if keeper.starts_with(root.join("drive-a")) {
+        ("drive-a", root.join("drive-b/Backup/IMG_0140.JPG"))
+    } else {
+        ("drive-b", root.join("drive-a/DCIM/IMG_0140.JPG"))
+    };
+    // The keeper's drive has a label and is unplugged.
+    let c = rusqlite::Connection::open(data.path().join("catalog.db")).unwrap();
+    let n = c
+        .execute(
+            "UPDATE source SET device_hint = 'class=rotational;label=Backup 2014' WHERE id = ?1",
+            [if keeper_drive == "drive-a" { 1 } else { 2 }],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(c);
+    std::fs::rename(root.join(keeper_drive), root.join("unplugged")).unwrap();
+    (data, drives, keeper, other)
+}
+
+#[test]
+fn scenario_export_cli_dry_run_names_the_copy_read() {
+    let (data, _drives, keeper, other) = online_copy_setup(false);
+    let lib = data.path().join("Library");
+    let args = ["export", "dry-run", "--library", lib.to_str().unwrap()];
+    let v = json(&ok(data.path(), &[&["--json"], &args[..]].concat()));
+    let d = &v["data"];
+    assert_eq!(d["totals"]["files"], 1, "{v}");
+    assert_eq!(d["totals"]["substituted"], 1, "{v}");
+    assert_eq!(d["totals"]["unavailable"], 0, "{v}");
+    assert_eq!(d["drives_to_connect"].as_array().unwrap().len(), 0, "{v}");
+    let f = &d["files"][0];
+    assert_eq!(
+        f["source_path"].as_str().map(PathBuf::from),
+        Some(other.clone()),
+        "{v}"
+    );
+    assert_eq!(
+        f["instead_of"]["source_path"].as_str().map(PathBuf::from),
+        Some(keeper.clone()),
+        "{v}"
+    );
+    assert!(f["instead_of"]["file"].is_i64(), "{v}");
+    assert_ne!(f["instead_of"]["file"], f["file"], "{v}");
+    assert!(f["instead_of"]["source"].is_i64(), "{v}");
+    assert_eq!(f["instead_of"]["volume_label"], "Backup 2014", "{v}");
+    assert!(
+        f["target"].as_str().unwrap().ends_with("/IMG_0140.JPG"),
+        "{v}"
+    );
+
+    let text = String::from_utf8(ok(data.path(), &args).stdout).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("copy "))
+        .expect("a copy line");
+    assert!(line.contains(other.to_str().unwrap()), "{text}");
+    assert!(
+        line.contains(&format!("identical copy of {}", keeper.display())),
+        "{text}"
+    );
+    assert!(line.contains("\"Backup 2014\" ("), "{text}");
+    assert!(line.contains("is offline"), "{text}");
+    assert!(
+        text.contains(
+            "1 file is read from a byte-identical copy because its keeper's source is offline"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("connect to export the rest"), "{text}");
+    assert!(!lib.exists(), "the dry run writes nothing");
+
+    // The run copies from the connected drive and says so; a second run has nothing to do.
+    let run_args = ["export", "run", "--library", lib.to_str().unwrap(), "--yes"];
+    let text = String::from_utf8(ok(data.path(), &run_args).stdout).unwrap();
+    assert!(text.contains("exported 1 files"), "{text}");
+    assert!(text.contains("read from a byte-identical copy"), "{text}");
+    let v = json(&ok(data.path(), &[&["--json"], &run_args[..]].concat()));
+    assert_eq!(v["data"]["copied"], 0, "{v}");
+}
+
+#[test]
+fn export_dry_run_names_the_drive_to_connect() {
+    let (data, _drives, _keeper, _other) = online_copy_setup(true);
+    let lib = data.path().join("Library");
+    let args = ["export", "dry-run", "--library", lib.to_str().unwrap()];
+    let v = json(&ok(data.path(), &[&["--json"], &args[..]].concat()));
+    let d = &v["data"];
+    // The shared photo and the connected drive's own photo are copied; the unplugged drive's own photo waits.
+    assert_eq!(d["totals"]["files"], 2, "{v}");
+    assert_eq!(d["totals"]["substituted"], 1, "{v}");
+    assert_eq!(d["totals"]["unavailable"], 1, "{v}");
+    assert_eq!(d["unavailable"][0]["volume_label"], "Backup 2014", "{v}");
+    let drives = d["drives_to_connect"].as_array().unwrap();
+    assert_eq!(drives.len(), 1, "{v}");
+    assert_eq!(drives[0]["volume_label"], "Backup 2014", "{v}");
+    assert_eq!(drives[0]["files"], 1, "{v}");
+    let text = String::from_utf8(ok(data.path(), &args).stdout).unwrap();
+    assert!(
+        text.contains("connect to export the rest: \"Backup 2014\" (drive-"),
+        "{text}"
+    );
+    assert!(text.contains("(1 file)"), "{text}");
 }

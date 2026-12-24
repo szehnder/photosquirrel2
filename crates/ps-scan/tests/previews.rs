@@ -468,13 +468,21 @@ mod posters {
             let log = dir.path().join("calls.log");
             let path = dir.path().join("fake-ffmpeg");
             let script = format!(
-                "#!/bin/sh\nss=; src=\nwhile [ $# -gt 0 ]; do case \"$1\" in -ss) ss=$2;; -i) src=$2;; esac; \
+                "#!/bin/sh\n[ \"$1\" = --warm-up ] && exit 0\nss=; src=\nwhile [ $# -gt 0 ]; do case \"$1\" in -ss) ss=$2;; -i) src=$2;; esac; \
                  shift; done\necho \"$src\" >> '{}'\n{}\n",
                 log.display(),
                 body.replace("FRAME", &frame.display().to_string())
             );
             ps_fixtures::scratch::write(&path, script).expect("tool");
             ps_fixtures::scratch::set_mode(&path, 0o755).expect("chmod");
+            // The first start of a new executable can take longer than a test's short timeout (macOS checks a
+            // new file when it is first run), and a call killed before its log line would not be counted: start
+            // the script once, before the calls that are counted.
+            let warm = std::process::Command::new(&path)
+                .arg("--warm-up")
+                .status()
+                .expect("the fake tool starts");
+            assert!(warm.success(), "{warm}");
             Tool {
                 _dir: dir,
                 path,
@@ -1119,6 +1127,45 @@ mod posters {
             kind(&env, &env.files(id)["DCIM/IMG_0100.MOV"]),
             ThumbKind::PosterFrame
         );
+    }
+
+    /// identical-copy-reuse (ADR-0144): a copy of a video whose poster frame is stored takes it; the tool is not
+    /// called for the copy.
+    #[test]
+    fn scenario_scanning_copy_of_a_video_takes_its_poster_frame() {
+        let _g = shared();
+        let v = videos(2);
+        let a = source("laptop", &[("IMG_0.MOV".to_owned(), v[0].clone())]);
+        let b = source(
+            "usb",
+            &[
+                ("backup/clip.mov".to_owned(), v[0].clone()),
+                ("backup/other.mov".to_owned(), v[1].clone()),
+            ],
+        );
+        let tool = Tool::working();
+        let env = env_with(tool.options());
+        let ia = env.add(&a.root);
+        completed(&env.scan(&[ia]));
+        assert_eq!(tool.calls().len(), 1, "{:?}", tool.calls());
+        let ib = env.add(&b.root);
+        let s = env.scan(&[ib]);
+        completed(&s);
+        assert_eq!(s.reused, 1, "{s:#?}");
+        // One more call: the video the backup alone holds.
+        let calls = tool.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].ends_with("other.mov"), "{calls:?}");
+        let original = env.files(ia).into_values().next().unwrap();
+        for (rel, r) in env.files(ib) {
+            assert_eq!(r.stage, Stage::Thumbed, "{rel}");
+            assert_eq!(r.preview, None, "{rel}");
+            assert_eq!(r.hashes, None, "{rel}");
+            assert_eq!(kind(&env, &r), ThumbKind::PosterFrame, "{rel}");
+        }
+        let copy = &env.files(ib)["backup/clip.mov"];
+        assert_eq!(copy.identity, original.identity);
+        assert_eq!(copy.capture_ms, original.capture_ms);
     }
 
     /// Copies of a video on two sources get one tool call between them in a rescan (one poster item per content

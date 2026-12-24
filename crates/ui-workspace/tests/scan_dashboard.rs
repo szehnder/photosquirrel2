@@ -1315,7 +1315,7 @@ fn scenario_app_shell_refresh_sources_command_in_the_palette(cx: &mut TestAppCon
     r.wait("the sources", |r| rows_online(r).len() == 2);
     let before = source_calls(&r);
     set_nas_online(&mut r, true);
-    r.cx.simulate_keystrokes("ctrl-k");
+    r.cx.simulate_keystrokes("secondary-k");
     r.cx.simulate_input("refresh sources");
     r.cx.run_until_parked();
     let shell = r.shell.clone();
@@ -1328,4 +1328,238 @@ fn scenario_app_shell_refresh_sources_command_in_the_palette(cx: &mut TestAppCon
     r.cx.simulate_keystrokes("enter");
     r.wait("the re-check", |r| rows_online(r) == vec![true, true]);
     assert_eq!(source_calls(&r) - before, 1);
+}
+
+/// ADR-0139: the row names the drive, says when an offline one was last seen, and says when another drive sits at
+/// the source's path (the Re-link button is on every row).
+#[gpui_kit::test]
+fn scenario_sources_sources_row_shows_the_volume_label_and_last_seen(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let three_days_ago = now - 3 * 86_400_000 - 60_000;
+    let set = |r: &Rig, other_volume: bool| {
+        let mut d = r.backend.drives.lock().unwrap();
+        d.insert(SourceId(1), (Some("Pictures SSD".into()), Some(now), false));
+        d.insert(
+            SourceId(2),
+            (
+                Some("Backup 2014".into()),
+                Some(three_days_ago),
+                other_volume,
+            ),
+        );
+    };
+    let recheck = |r: &mut Rig| {
+        let m = r.monitor();
+        r.cx.update(|_, cx| {
+            m.update(cx, |m, cx| {
+                m.recheck_sources(ui_workspace::views::scan::Recheck::Asked, cx)
+            })
+        });
+    };
+    set(&r, false);
+    recheck(&mut r);
+    r.wait("the labels", |r| {
+        label("source-row-2", &mut r.cx).is_some_and(|l| l.contains("Backup 2014"))
+    });
+    let online = label("source-row-1", &mut r.cx).unwrap();
+    assert!(online.contains("“Pictures SSD”"), "{online}");
+    assert!(
+        !online.contains("ast seen"),
+        "an online drive is here: {online}"
+    );
+    let offline = label("source-row-2", &mut r.cx).unwrap();
+    assert!(offline.contains("offline"), "{offline}");
+    assert!(
+        offline.contains("“Backup 2014”, last seen 3 days ago"),
+        "{offline}"
+    );
+    // Another drive at the source's path.
+    set(&r, true);
+    recheck(&mut r);
+    r.wait("the other-drive note", |r| {
+        label("source-row-2", &mut r.cx)
+            .is_some_and(|l| l.contains("Another drive is at this path"))
+    });
+    let other = label("source-row-2", &mut r.cx).unwrap();
+    assert!(
+        other.contains("offline") && other.contains("Re-link"),
+        "{other}"
+    );
+    assert_eq!(
+        label("source-relink-2", &mut r.cx).as_deref(),
+        Some("Re-link…")
+    );
+}
+
+#[gpui_kit::test]
+fn scenario_scan_progress_dashboard_says_folders_were_not_read(cx: &mut TestAppContext) {
+    let mut r = rig(cx, one_small_source());
+    r.backend.scan.set_unread(vec![
+        "1: Photos/2012".to_owned(),
+        "1: Photos/2020".to_owned(),
+        "1: Shared/Mom".to_owned(),
+    ]);
+    start_all(&mut r);
+    r.wait("the run to complete", |r| {
+        r.snap(|s| s.status) == Some(RunStatus::Completed)
+    });
+    r.wait("the notice", |r| exists("summary-unread-notice", &mut r.cx));
+    let text = label("summary-unread-notice", &mut r.cx).unwrap();
+    assert!(text.starts_with("3 folders could not be read."), "{text}");
+    assert!(
+        text.contains("Their photos were left as they are (nothing was marked missing)"),
+        "{text}"
+    );
+    assert_eq!(
+        label("summary-unread-names", &mut r.cx).as_deref(),
+        Some("1: Photos/2012, 1: Photos/2020, 1: Shared/Mom")
+    );
+    // One folder reads differently; none shows no notice.
+    assert!(
+        ui_workspace::views::scan_dashboard::unread_text(1)
+            .starts_with("1 folder could not be read. Its photos were left as they are")
+    );
+}
+
+#[gpui_kit::test]
+fn no_unread_notice_when_every_folder_was_read(cx: &mut TestAppContext) {
+    let mut r = rig(cx, one_small_source());
+    start_all(&mut r);
+    r.wait("the run to complete", |r| {
+        r.snap(|s| s.status) == Some(RunStatus::Completed)
+    });
+    r.tick(500);
+    assert!(!exists("summary-unread-notice", &mut r.cx));
+}
+
+fn demo_summaries() -> Vec<ui_workspace::scan_backend::DriveSummaryRow> {
+    use ui_workspace::scan_backend::{DriveSummaryRow, SummaryTone};
+    vec![
+        DriveSummaryRow {
+            id: SourceId(1),
+            headline: "Not safe to wipe: 57 photos (1.2 GB) are only on this drive.".into(),
+            breakdown: vec![
+                "1,200 photos (30.0 GB) in 1,310 files.".into(),
+                "Only on this drive: 57 photos (1.2 GB).".into(),
+                "Also on “Backup 2014”, byte for byte: 900 photos (22.0 GB); 12 of them not in the library."
+                    .into(),
+            ],
+            only_here: 57,
+            tone: SummaryTone::NotSafe,
+        },
+        DriveSummaryRow {
+            id: SourceId(2),
+            headline: "Safe to wipe: all 900 photos have a verified copy in the library.".into(),
+            breakdown: vec!["Only on this drive: 0 photos (0 B).".into()],
+            only_here: 0,
+            tone: SummaryTone::Safe,
+        },
+    ]
+}
+
+fn summary_calls(r: &Rig) -> usize {
+    r.backend
+        .summary_calls
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// ADR-0143: each source's row carries its drive summary in one line; Details opens the breakdown, with the link
+/// to the photos that are only on the drive when there are any.
+#[gpui_kit::test]
+fn scenario_sources_sources_row_shows_the_drive_summary(cx: &mut TestAppContext) {
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    assert!(summary_calls(&r) >= 1, "read when the view opens");
+    assert!(!exists("source-summary-1", &mut r.cx), "nothing known yet");
+    *r.backend.summaries.lock().unwrap() = demo_summaries();
+    let before = summary_calls(&r);
+    click("sources-refresh", &mut r.cx);
+    r.wait("the summaries", |r| exists("source-summary-2", &mut r.cx));
+    assert_eq!(summary_calls(&r) - before, 1, "Refresh reads them again");
+    assert_eq!(
+        label("source-summary-1", &mut r.cx).as_deref(),
+        Some("Not safe to wipe: 57 photos (1.2 GB) are only on this drive.")
+    );
+    assert_eq!(
+        label("source-summary-2", &mut r.cx).as_deref(),
+        Some("Safe to wipe: all 900 photos have a verified copy in the library.")
+    );
+    // Closed until asked for.
+    assert!(!exists("source-breakdown-1", &mut r.cx));
+    assert_eq!(
+        label("source-summary-toggle-1", &mut r.cx).as_deref(),
+        Some("Details")
+    );
+    click("source-summary-toggle-1", &mut r.cx);
+    r.wait("the breakdown", |r| exists("source-breakdown-1", &mut r.cx));
+    let lines = label("source-breakdown-1", &mut r.cx).unwrap();
+    assert!(
+        lines.contains("Only on this drive: 57 photos (1.2 GB)."),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("Also on “Backup 2014”, byte for byte: 900 photos"),
+        "{lines}"
+    );
+    assert_eq!(
+        label("source-only-here-1", &mut r.cx).as_deref(),
+        Some("Show the 57 photos only on this drive")
+    );
+    assert!(
+        !exists("source-breakdown-2", &mut r.cx),
+        "one row at a time"
+    );
+    // A drive with nothing only on it offers no link.
+    click("source-summary-toggle-2", &mut r.cx);
+    r.wait("the other breakdown", |r| {
+        exists("source-breakdown-2", &mut r.cx)
+    });
+    assert!(!exists("source-only-here-2", &mut r.cx));
+    click("source-summary-toggle-1", &mut r.cx);
+    r.wait("the breakdown to close", |r| {
+        !exists("source-breakdown-1", &mut r.cx)
+    });
+    assert_eq!(
+        label("source-summary-toggle-1", &mut r.cx).as_deref(),
+        Some("Details")
+    );
+}
+
+/// ADR-0143: "Only on this drive" opens the Library on those photos; the chip there removes the filter.
+#[gpui_kit::test]
+fn scenario_gallery_only_on_this_drive_opens_the_library(cx: &mut TestAppContext) {
+    use ui_workspace::views::library::LibraryHub;
+    let mut r = nas_rig(cx);
+    r.wait("the sources", |r| rows_online(r).len() == 2);
+    *r.backend.summaries.lock().unwrap() = demo_summaries();
+    click("sources-refresh", &mut r.cx);
+    r.wait("the summaries", |r| exists("source-summary-1", &mut r.cx));
+    click("source-summary-toggle-1", &mut r.cx);
+    r.wait("the breakdown", |r| exists("source-only-here-1", &mut r.cx));
+    click("source-only-here-1", &mut r.cx);
+    r.wait("the Library", |r| {
+        r.cx.update(|_, cx| {
+            LibraryHub::library(cx).is_some_and(|l| l.read(cx).filters.only_on == Some(SourceId(1)))
+        })
+    });
+    let lib = r.cx.update(|_, cx| LibraryHub::library(cx).unwrap());
+    let query = r.cx.update(|_, cx| lib.read(cx).filters.query());
+    assert_eq!(query.only_on, Some(SourceId(1)));
+    assert!(query.dispositions.is_empty() && query.filter.sources.is_none());
+    r.wait("the chip", |r| {
+        exists("library-active-only-here", &mut r.cx)
+    });
+    assert_eq!(
+        label("library-active-only-here", &mut r.cx).as_deref(),
+        Some("Remove Only on this drive")
+    );
+    click("library-active-only-here", &mut r.cx);
+    r.wait("the filter to go", |r| {
+        r.cx.update(|_, cx| lib.read(cx).filters.only_on.is_none())
+    });
 }

@@ -195,7 +195,7 @@ fn scenario_app_shell_shortcuts_switch_views(cx: &mut TestAppContext) {
     assert!(exists("view-library", &mut cx));
     cx.simulate_keystrokes("e");
     assert_eq!(active(&mut cx), (ViewId::Library, LibraryMode::Loupe));
-    cx.simulate_keystrokes("ctrl-,");
+    cx.simulate_keystrokes("secondary-,");
     assert!(
         exists("settings-window", &mut cx),
         "platform settings shortcut"
@@ -214,7 +214,7 @@ fn scenario_app_shell_palette_finds_commands(cx: &mut TestAppContext) {
     init_app(cx, backend.clone(), None);
     let (shell, mut cx) = open(cx);
     wait_loaded(&shell, &mut cx);
-    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_keystrokes("secondary-k");
     assert!(exists("command-palette", &mut cx));
     // Every registered command is listed with an empty query.
     let all = cx.update(|_, cx| shell.read(cx).palette().unwrap().read(cx).rows().len());

@@ -49,6 +49,44 @@ Without a decoder, HEIC photos are still found, catalogued, de-duplicated as exa
 install, restart PhotoSquirrel and rescan: only those photos are read again, and they get previews and are matched
 to their resized or re-exported JPEG copies.
 
+### What's new in 0.7.0
+
+- **Two drives that mount at the same place are no longer mixed up (macOS and Windows).** PhotoSquirrel now records
+  which volume a folder is on, as it already did on Linux. If another drive is mounted where one of your sources
+  was, that source stays offline and says "Another drive is at this path": nothing of the other drive is scanned
+  and none of your photos is marked missing. Folders added with an older version record their volume at their next
+  scan. The Sources list shows each drive's label and when an offline drive was last seen.
+- macOS and Windows now know whether a drive is an SSD, a hard disk or a network share when a scan starts, so a hard
+  disk is read by fewer readers from the first second.
+- **A folder that cannot be read no longer makes its photos "missing".** If a rescan cannot open a folder (a
+  permission change, a cable or share that hiccups), the photos already catalogued under it stay exactly as they
+  were: not missing, same duplicate groups, same best copies. The scan summary names the folders that were not read;
+  scan again once they can be read, and photos that are really gone are marked missing then. A scan whose results
+  could not be compared with, or written to, the catalog is now shown as incomplete and can be resumed, instead of
+  looking finished.
+- **Export no longer waits for an unplugged drive when the same file is on a connected one.** If the best copy of
+  a photo is on a drive that is not connected and a byte-identical copy is on one that is, the export reads that
+  copy; the library file is the same and nothing is copied twice when the drive returns. The plan says how many
+  files are read this way and which drives to connect for the rest, by their label. A lesser (resized or re-saved)
+  copy is never exported instead, pairs stay whole, and videos over 256 MB still wait for their own drive. The
+  Duplicates view now marks copies that are on a drive that is not connected.
+- **Several folders of one drive no longer compete.** Folders added separately from the same drive are now read
+  by one set of readers, one folder after the other, instead of one set each; on a hard disk the sets made each
+  other seek. The second folder's row shows no readers until the first is done. Folders on different drives are
+  still read at the same time.
+
+- **"Is this drive safe to wipe?" has an answer.** Under every source, the Sources view now says how many of its
+  photos exist nowhere else, how many are also on which other drive (connected or not) and how many are already in
+  the library, before any export and without reading the drive. "Safe to wipe" is said only when every photo on the
+  drive has a verified copy in the library; identical copies on other drives are named separately, and a resized
+  copy elsewhere never counts as a copy of an original. *Show the photos only on this drive* opens them in the
+  Library. On the command line: `photosquirrel-cli sources summary`.
+
+- **Backups of what was already scanned go much faster.** A file whose exact bytes PhotoSquirrel has already
+  analysed on another drive or in another folder is still read in full and compared, but no longer decoded a second
+  time: it takes the preview and the look-alike fingerprint of the copy already known. Its dates and its place in
+  folders stay its own. In our measurement a drive of byte copies of 12-megapixel JPEGs scanned 12 times faster.
+
 ### What's new in 0.6.1
 
 - **Updates arrive gradually, and there is a beta channel.** A new release is offered to a few installations first

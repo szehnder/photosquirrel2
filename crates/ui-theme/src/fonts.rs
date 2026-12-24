@@ -40,7 +40,8 @@ pub fn mono_font() -> gpui_kit::Font {
     gpui_kit::font(MONO_FONT_FAMILY)
 }
 
-#[cfg(test)]
+// Not on macOS: its platform can only be created on the main thread, and tests run on others.
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     #![allow(clippy::unwrap_used)]
 

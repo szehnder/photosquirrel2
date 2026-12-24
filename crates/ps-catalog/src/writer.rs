@@ -114,6 +114,10 @@ pub enum Command {
         volume_uuid: Option<String>,
         device_hint: Option<String>,
     },
+    /// A source's root was found online at `at_ms` (ADR-0139): the `seen=` part of its device hint. The stored hint
+    /// is edited inside the writer's transaction, so its other parts (`ids=`, a volume identity recorded a moment
+    /// ago) are kept. A hint that is not the scanner's (`class=...`) is left alone.
+    SetSourceSeen { source: SourceId, at_ms: i64 },
     /// A source's total size and content fingerprint, recorded by its first completed scan (ADR-0121). `None`
     /// leaves the fingerprint unset (no file to sample yet), so a later completed scan measures again.
     SetSourceMeasure {
@@ -199,6 +203,7 @@ impl Command {
             Command::RelinkSource { .. } => "relink_source",
             Command::SetDeviceHint { .. } => "set_device_hint",
             Command::SetVolumeIdentity { .. } => "set_volume_identity",
+            Command::SetSourceSeen { .. } => "set_source_seen",
             Command::FoldSource { .. } => "fold_source",
             Command::RemoveSource { .. } => "remove_source",
             Command::MoveFile { .. } => "move_file",
@@ -225,6 +230,8 @@ enum Msg {
     /// [`Msg::Exec`] committed with `synchronous = FULL` (the cleanup journal, ADR-0064).
     ExecDurable(ExecFn, Sender<Result<()>>),
     Flush(Sender<WriteErrors>),
+    /// Reply when everything queued before this has been applied (nothing is committed for it).
+    Reached(Sender<()>),
     AddSource(NewSource, Sender<Result<SourceId>>),
     StartRun(
         Vec<SourceId>,
@@ -391,6 +398,15 @@ impl Writer {
         } else {
             Err(CatalogError::Write(errors))
         }
+    }
+
+    /// Wait until the writer has applied every command queued before this call. Nothing is committed for it: a
+    /// producer that would otherwise fill the queue uses it to stay one batch ahead of the writer, so a flush
+    /// (a pause, a cancel) never has a full queue to work through.
+    pub fn wait_applied(&self) -> Result<()> {
+        let (ack, rx) = bounded(1);
+        self.send(Msg::Reached(ack))?;
+        rx.recv().map_err(|_| CatalogError::WriterClosed)
     }
 
     /// Run `f` on the writer connection atomically (a savepoint inside the current batch), commit, and return
@@ -586,6 +602,9 @@ impl WriterThread {
                 Msg::Flush(ack) => {
                     self.commit_batch();
                     let _ = ack.send(std::mem::take(&mut self.errors));
+                }
+                Msg::Reached(ack) => {
+                    let _ = ack.send(());
                 }
                 Msg::Exec(f, reply, constraints) => {
                     self.constraints_dirty |= constraints;
@@ -929,6 +948,22 @@ impl WriterThread {
                     )?
                     .execute(params![source.0, volume_uuid, device_hint])?;
                 expect_one(n, "unknown source")
+            }),
+            Command::SetSourceSeen { source, at_ms } => self.row(name, None, |c| {
+                let hint: Option<String> = {
+                    let mut stmt =
+                        c.prepare_cached("SELECT device_hint FROM source WHERE id = ?1")?;
+                    let mut rows = stmt.query(params![source.0])?;
+                    match rows.next()? {
+                        Some(r) => r.get(0)?,
+                        None => return expect_one(0, "unknown source"),
+                    }
+                };
+                if let Some(next) = hint.as_deref().and_then(|h| hint_with_seen(h, at_ms)) {
+                    c.prepare_cached("UPDATE source SET device_hint = ?2 WHERE id = ?1")?
+                        .execute(params![source.0, next])?;
+                }
+                Ok(())
             }),
             Command::SetSourceMeasure {
                 source,
@@ -1758,4 +1793,19 @@ fn start_run(
         scope
     ])?;
     Ok(ScanRunId(c.last_insert_rowid()))
+}
+
+/// `hint` (a scanner device hint, `class=..;fs=..;dev=..`) with its `seen=` part set to `at_ms` and its other parts
+/// kept in order (ADR-0139). `None` for a hint that is not the scanner's.
+pub fn hint_with_seen(hint: &str, at_ms: i64) -> Option<String> {
+    if !hint.starts_with("class=") {
+        return None;
+    }
+    let mut parts: Vec<String> = hint
+        .split(';')
+        .filter(|p| !p.is_empty() && !p.starts_with("seen="))
+        .map(str::to_owned)
+        .collect();
+    parts.push(format!("seen={at_ms}"));
+    Some(parts.join(";"))
 }

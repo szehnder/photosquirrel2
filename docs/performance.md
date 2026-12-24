@@ -93,6 +93,42 @@ joins) varies most. With best-of-three, one low base run failed identical code a
 records each run under `samples`; a base without them (measured by an older xtask) is compared by its best run, with
 a warning.
 
+### Control latency: what a paused scan was still doing (ADR-0153)
+
+Runs 51477633593, 51506013570 and 51626512362 failed the relative check on `control-latency-p95`: 58.95 ms against
+21.24 ms, 54.91 against 25.81 and 43.84 against 21.36, on the branch that added identical-copy reuse (ADR-0144).
+With reuse turned off the same runner measured 17 to 21 ms, and `Scanner::pause` itself returned in under 1.5 ms.
+
+The trials are at fixed file counts (the test's seeded positions), and the slow ones were the same every run: the
+pauses at 41% and the cancels at 42% and 53% of the corpus, all on its second drive. Logging when each busy thread
+parked after a pause (three CPU workers, release build, development Mac; the logging is not committed) showed two
+things, neither of them new with reuse:
+
+- **A PNG decode did not ask its stop check.** The second drive holds 2 to 4 megapixel PNG edits among byte copies
+  of the first drive's files; a 2400x1600 PNG decoded for 36 ms in one call on the Mac. Of 21 workers still busy
+  more than 8 ms after a pause or cancel, 18 were in a PNG decode, with reuse on and off alike. Reuse changed how
+  often a trial meets one: the copies around the PNGs now cost nothing, so at those file counts the scan is inside
+  the PNG decodes nearly all of the time. On the runner the trials at those positions took up to 64 ms with reuse and at most
+  35 ms in the 10-trial control without; the parent commit's own five runs were 21.31, 29.56, 21.36, 21.23 and
+  47.75 ms.
+- **A reader waiting for a buffer slot stayed busy for up to 20 ms** (the wait of `ByteBudget::acquire`), which no
+  pause or cancel woke. This was the steady 21 ms of the parent commit on runners (27 to 31 ms on the Mac, whose
+  timed waits end late).
+
+Since ADR-0153 a PNG decode asks every 16 rows and a pause or cancel wakes the waiting readers. On the Mac the p95
+of 20 trials fell from 27.9 ms with reuse and 30.1 ms without (medians of 8 runs each) to 12.1 ms and 12.4 ms
+(medians of 10 alternated runs each, on a machine that was also compiling; single runs from 3.5 to 161 ms).
+
+What was ruled out: the donor lookup and the thumbnail-store read of the reuse path (a worker that was in them at
+a pause was idle 0.2 to 0.5 ms later; once, on the loaded machine, 7.5 ms); the persist thread and the catalog writer (they hold no busy guard, and the flush inside
+`pause` took under 1.5 ms on the runner); more runnable threads than cores (with 18 busy-loop threads beside the
+scan on the Mac, reuse on and off measured alike, p95 35 to 52 ms against 32 to 56 ms over four alternated runs).
+Commit de08b46 (the persist thread waits until the catalog writer has applied what is queued before it submits the
+next batch) names the writer's queue as the cause in its message; that was wrong, and the commit did not change the
+runner's numbers. It stays because it bounds what the flush inside `pause` has to work through when rows arrive
+faster than a slow disk writes them, which is the one case where the earlier measurements on the Mac did show the
+flush.
+
 Absolute numbers on a runner mean little, and the job does not fail on them. In run 39965164278,
 `scan-analysis-12mp` measured 19.0 ms against the 6.67 ms bound because that bound is for 16 hardware threads
 (150 files/s) and a runner has 4: 4.83 ms x 16 / 4 = 19.3 ms, the same for base and head. The budget test asserts
@@ -124,6 +160,8 @@ the test now asserts 800 ms, and an xtask unit test keeps every `budget(...)` bo
 | `tiff-analysis-decode` | median <= 1000 ms | component | tiff-support | 319.56 ms |
 | `tiff-stream-memory` | max <= 4 MB | component | tiff-support | 0.94 MB |
 | `duplicates-list-reload` | median <= 150 ms (ADR-0133) | component | ai-filtered-duplicates | 52.38 ms |
+| `drive-summary` | median <= 5 s (ADR-0143) | component | drive-summary | 2.4 s (macOS, see below) |
+| `rescan-identical-backup` | median <= 1 ms per file (ADR-0144) | component | identical-copy-reuse | 0.17 ms (macOS, see below) |
 
 Recorded 2026-10-21 with `cargo xtask bench --check --update-baseline` (balanced power profile, on AC, load
 average below 2). Repeated runs on this machine vary by up to about 60% for the sub-millisecond hashing
@@ -140,6 +178,19 @@ are not in it. The process-level figure is the peak resident size quoted below.
 duplicates-list-reload` (ADR-0133): the slower of a reload after a review mark and a reload with an AI filter, on
 1M files with 100,000 groups of 3 and an insight per keeper, through the review cache. The first, uncached load of
 the same list is about 0.67 s and is not budgeted; before the cache every reload cost that (0.9 s with an AI filter).
+
+`drive-summary` was measured 2026-12-23 on the development Mac (release build, other builds running, so not a
+baseline): 2.2 to 2.8 s for every source's summary on 1M files in three sources with 100,000 groups and 180,000
+ledger rows (ADR-0143). About 0.9 s reads the file rows and groups, 0.2 s derives the dispositions, 0.15 s is the
+summary; the rest finds the rows that wait for a rescan, which in the synthetic catalog is every analysed row. The
+baseline value (2.35 s) was recorded there with `cargo xtask bench --check --update-baseline --only drive-summary`;
+record it again on the reference Linux machine.
+
+`rescan-identical-backup` was measured 2026-12-23 on the same Mac (release, 17 workers, warm cache, other builds
+running): a source of 2,000 paths that are byte copies of 50 already scanned 12 MP JPEGs scans in 0.28 s, 0.14 ms per
+file or about 7,200 files per second, the regroup and the shot-quality pass included (0.17 ms in the run that
+recorded the baseline value). With every copy decoded again, as before ADR-0144, the same scan takes 3.31 s:
+1.65 ms per file, 604 files per second. The test prints both. Record the baseline again on the reference machine.
 
 ### Large TIFF scans (ADR-0084, ADR-0086)
 

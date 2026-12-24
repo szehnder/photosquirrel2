@@ -124,6 +124,8 @@ struct State {
     undecoded: Vec<ps_model::Undecoded>,
     /// Damaged files the summary reports (ADR-0115).
     damaged: u64,
+    /// Folders the summary reports as not read.
+    unread: Vec<String>,
 }
 
 /// A deterministic, I/O-free scan engine.
@@ -169,6 +171,7 @@ impl FakeScanService {
                 stop_at_ms: None,
                 undecoded: Vec::new(),
                 damaged: 0,
+                unread: Vec::new(),
             }),
             snapshots: AtomicU64::new(0),
         }
@@ -597,6 +600,9 @@ impl FakeScanService {
             groups_split: 0,
             undecoded: s.undecoded.clone(),
             damaged: s.damaged,
+            unread: s.unread.len() as u64,
+            unread_names: s.unread.clone(),
+            problems: Vec::new(),
         })
     }
 
@@ -608,6 +614,11 @@ impl FakeScanService {
     /// Damaged files the simulated run's summary reports (headless tests, scripted screenshots).
     pub fn set_damaged(&self, n: u64) {
         self.lock().damaged = n;
+    }
+
+    /// Folders the simulated run's summary reports as not read (headless tests).
+    pub fn set_unread(&self, names: Vec<String>) {
+        self.lock().unread = names;
     }
 }
 

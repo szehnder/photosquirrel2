@@ -1,4 +1,4 @@
-//! `sources add|list|relink|remove`.
+//! `sources add|list|summary|relink|remove`.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,12 @@ pub struct SourceRow {
     pub volume_uuid: Option<String>,
     /// The filesystem keeps file ids across mounts (ADR-0112): `false` on FAT and exFAT, `null` when not recorded.
     pub stable_file_ids: Option<bool>,
+    /// The volume's label, when it has one (ADR-0139).
+    pub volume_label: Option<String>,
+    /// When the root was last found online, Unix ms (ADR-0139); `null` when never recorded.
+    pub last_seen_ms: Option<i64>,
+    /// Another drive is mounted at the root (ADR-0139): offline; `sources relink` if the drive moved.
+    pub other_volume: bool,
     pub total_bytes: Option<u64>,
     pub files: u64,
     pub analyzed: u64,
@@ -43,6 +49,9 @@ fn row(svc: &ps_service::scan::ScanService, s: &SourceInfo) -> Result<SourceRow>
         device: s.device.as_str().to_owned(),
         volume_uuid: s.volume_uuid.clone(),
         stable_file_ids: s.stable_file_ids,
+        volume_label: s.volume_label.clone(),
+        last_seen_ms: s.last_seen_ms,
+        other_volume: s.other_volume,
         total_bytes: s.total_bytes,
         files: counts.iter().map(|(_, n)| *n).sum(),
         analyzed: n(&[Stage::Analyzed, Stage::Thumbed]),
@@ -106,16 +115,105 @@ pub fn list(ctx: &Ctx) -> Result<()> {
                     r.files.to_string(),
                     r.analyzed.to_string(),
                     r.total_bytes.map_or("-".into(), bytes),
+                    r.volume_label.clone().unwrap_or_else(|| "-".into()),
                     r.root.display().to_string(),
                 ]
             })
             .collect();
         table(
             &[
-                "ID", "STATUS", "DEVICE", "FILES", "ANALYZED", "SIZE", "ROOT",
+                "ID", "STATUS", "DEVICE", "FILES", "ANALYZED", "SIZE", "LABEL", "ROOT",
             ],
             &cells,
         );
+        for r in rows.iter().filter(|r| r.other_volume) {
+            println!(
+                "source {}: another drive is mounted at {}; if this source's drive is elsewhere: photosquirrel-cli sources relink {} <folder>",
+                r.id,
+                r.root.display(),
+                r.id
+            );
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct SummaryRow {
+    #[serde(flatten)]
+    row: ps_service::drive_summary::DriveRow,
+    standing: ps_service::drive_summary::Standing,
+    /// The one-line statement: says "safe to wipe" only when it is.
+    headline: String,
+    breakdown: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    /// The library the "in the library" figures are about; `null` before any export.
+    library: Option<PathBuf>,
+    library_reachable: bool,
+    drives: Vec<SummaryRow>,
+}
+
+/// `sources summary [SOURCE]`: what on each source exists nowhere else, what is also on which other sources and
+/// in the library, and whether it is safe to wipe (ADR-0143). From the catalog: no source is read.
+pub fn summary(ctx: &Ctx, source: Option<i64>) -> Result<()> {
+    let svc = ctx.reader()?;
+    // Fresh online marks (an observer does not store them).
+    let online: std::collections::HashMap<SourceId, bool> = svc
+        .refresh_sources()?
+        .iter()
+        .map(|s| (s.id, s.status == SourceStatus::Online))
+        .collect();
+    let mut report = svc.exports().drive_summary(None)?;
+    for d in &mut report.drives {
+        if let Some(o) = online.get(&d.drive.id) {
+            d.drive.online = *o;
+        }
+    }
+    if let Some(id) = source
+        && report.row(SourceId(id)).is_none()
+    {
+        bail!("unknown source {id}");
+    }
+    let drives = report
+        .drives
+        .iter()
+        .filter(|d| source.is_none_or(|id| d.drive.id == SourceId(id)))
+        .map(|d| SummaryRow {
+            row: d.clone(),
+            standing: d.standing(),
+            headline: report.headline(d),
+            breakdown: report.breakdown(d),
+        })
+        .collect();
+    let out = Summary {
+        library: report.library.clone(),
+        library_reachable: report.library_reachable,
+        drives,
+    };
+    emit(ctx.json, "sources summary", &out, |o| {
+        if o.drives.is_empty() {
+            println!("no sources yet: photosquirrel-cli sources add <folder>");
+            return;
+        }
+        for (i, d) in o.drives.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            let r = &d.row.drive;
+            println!(
+                "source {} {} ({}, {})",
+                r.id,
+                r.display_name(),
+                r.root.display(),
+                if r.online { "online" } else { "offline" }
+            );
+            println!("  {}", d.headline);
+            for line in &d.breakdown {
+                println!("  - {line}");
+            }
+        }
     })
 }
 

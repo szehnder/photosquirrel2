@@ -94,6 +94,7 @@ impl Sources {
                 root,
                 online: true,
                 name: format!("drive-{i}"),
+                label: None,
             });
         }
         Self {
@@ -162,6 +163,7 @@ pub fn unit(files: Vec<KeeperFile>) -> ExportUnit {
             source: f.source,
             rel_path: f.rel_path.clone(),
             content: Some(f.content),
+            read_from: None,
         })
         .collect();
     ExportUnit {
@@ -225,6 +227,7 @@ pub fn corpus_model(c: &SmallCorpus, drives: &[&str], offline: &[&str]) -> Corpu
             root: c.root.join(d),
             online: !offline.contains(&d.as_str()),
             name: d.clone(),
+            label: None,
         })
         .collect();
     let sid =
@@ -315,6 +318,7 @@ pub fn corpus_model(c: &SmallCorpus, drives: &[&str], offline: &[&str]) -> Corpu
                     source: sid(&m.drive),
                     rel_path: rel(m.path.strip_prefix(&format!("{}/", m.drive)).expect("p")),
                     content: ContentId::from_hex(&m.content, ContentIdKind::Full),
+                    read_from: None,
                 })
                 .collect(),
             keeper_reasons: vec![format!("truth keeper of {g}")],

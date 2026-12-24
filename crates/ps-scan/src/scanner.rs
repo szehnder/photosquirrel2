@@ -42,6 +42,15 @@ pub struct SourceInfo {
     /// Whether the source's filesystem keeps file ids across mounts (ADR-0112): `false` on FAT and exFAT, `None`
     /// when not recorded (a source not scanned since ADR-0112, or Windows, which collects none).
     pub stable_file_ids: Option<bool>,
+    /// The label of the source's volume, when it has one (ADR-0139).
+    pub volume_label: Option<String>,
+    /// When the source's root was last found online, Unix ms (ADR-0139): at a scan start, a re-link or a refresh by
+    /// the catalog's owner. `None` for a source not seen since this was recorded.
+    pub last_seen_ms: Option<i64>,
+    /// The last refresh found a folder at the root on another volume than the recorded one (ADR-0139): another
+    /// drive is mounted at this path, and a re-link is what brings the source back. Set by
+    /// [`Scanner::refresh_sources`] only; never stored.
+    pub other_volume: bool,
 }
 
 impl SourceInfo {
@@ -67,6 +76,15 @@ impl SourceInfo {
                 .as_deref()
                 .and_then(VolumeInfo::ids_from_hint)
                 .and_then(IdStability::stable_file_ids),
+            volume_label: r
+                .device_hint
+                .as_deref()
+                .and_then(VolumeInfo::label_from_hint),
+            last_seen_ms: r
+                .device_hint
+                .as_deref()
+                .and_then(VolumeInfo::seen_from_hint),
+            other_volume: false,
         }
     }
 }
@@ -149,7 +167,7 @@ impl std::fmt::Debug for Scanner {
 /// One root check in flight: its answer once the thread has it, and the wake-up of everyone waiting for it.
 #[derive(Default)]
 struct CheckSlot {
-    up: Mutex<Option<bool>>,
+    up: Mutex<Option<RootState>>,
     done: parking_lot::Condvar,
 }
 
@@ -162,42 +180,67 @@ struct CheckGuard {
     map: Arc<Mutex<HashMap<CheckKey, Arc<CheckSlot>>>>,
     key: CheckKey,
     slot: Arc<CheckSlot>,
+    /// What the check found; none when it panicked (the root then reads as missing).
+    answer: Option<RootState>,
 }
 
 impl CheckGuard {
-    fn finish(self, up: bool) {
-        *self.slot.up.lock() = Some(up);
+    fn finish(mut self, up: RootState) {
+        self.answer = Some(up);
     }
 }
 
 impl Drop for CheckGuard {
     fn drop(&mut self) {
-        self.map.lock().remove(&self.key);
-        self.slot.up.lock().get_or_insert(false);
+        // The answer is published only once the check has left the table, under the table's lock: whoever reads
+        // an answer can be sure the next refresh will not find this finished check and join it. (Published first,
+        // a refresh that came right after the one that read the answer joined the finished check and reported the
+        // root's previous state.)
+        let mut map = self.map.lock();
+        map.remove(&self.key);
+        *self.slot.up.lock() = Some(self.answer.unwrap_or(RootState::Missing));
+        drop(map);
         self.slot.done.notify_all();
     }
 }
 
+/// What a root check found (ADR-0136, ADR-0139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootState {
+    /// The root is a folder on the recorded volume (or no volume was recorded, or none is known now).
+    Online,
+    /// No folder at the root, or the check did not answer.
+    Missing,
+    /// A folder is there, on a volume with another UUID than the recorded one: another drive at the path, or the
+    /// empty mount point an unplugged drive left behind.
+    OtherVolume,
+}
+
 /// The online check itself: the root is a folder and, when a volume UUID was recorded and one is found now, they match.
-/// An empty mount point left behind by an unplugged drive is not the drive.
-fn root_is_online(
+/// An empty mount point left behind by an unplugged drive is not the drive, and neither is another drive mounted at
+/// the same path.
+fn root_state(
     fs: &crate::fs::SourceFs,
     root: &Path,
     want: Option<&str>,
     probe: Option<&(dyn Fn(&Path) -> Option<String> + Send + Sync)>,
-) -> bool {
+) -> RootState {
     if !fs.metadata(root).is_ok_and(|m| m.is_dir()) {
-        return false;
+        return RootState::Missing;
     }
     let now = match probe {
         Some(p) => p(root),
-        None => source::volume_info(root).uuid,
+        None => source::volume_uuid(root),
     };
     match (want, now) {
-        (Some(want), Some(now)) => want == now,
-        _ => true,
+        (Some(want), Some(now)) if want != now => RootState::OtherVolume,
+        _ => RootState::Online,
     }
 }
+
+/// A source's last-seen time is stored again only when the stored one is older than this (ADR-0139): a refresh
+/// does not write for every look.
+const SEEN_EVERY_MS: i64 = 60_000;
 
 fn mark_video_placeholders(catalog: &Catalog, thumbs: &ThumbStore) -> ps_catalog::Result<()> {
     let task = ps_catalog::previews::VIDEO_PLACEHOLDER_TASK;
@@ -483,10 +526,14 @@ impl Scanner {
         if let Some(f) = &self.options().device_class {
             volume.class = f(&root);
         }
+        let hint = volume.hint();
         let id = self.catalog.writer().add_source(NewSource {
             root: path_to_bytes(&root),
             volume_uuid: volume.uuid.clone(),
-            device_hint: Some(volume.hint()),
+            // Seen now (ADR-0139): the root was just found.
+            device_hint: Some(
+                ps_catalog::hint_with_seen(&hint, crate::pipeline::now_ms()).unwrap_or(hint),
+            ),
             total_bytes: None,
             fingerprint: None,
         })?;
@@ -509,13 +556,13 @@ impl Scanner {
     }
 
     /// Whether each source's root is reachable and is the same volume it was (ADR-0006), waiting at most `limit`
-    /// for the answers (ADR-0136). `None` is no answer in time (a slow or hung mount), `Some(false)` a definite
-    /// "not a folder / not that volume". Every root runs on its own thread and all are waited for against one
+    /// for the answers (ADR-0136). `None` is no answer in time (a slow or hung mount), `Missing` and `OtherVolume`
+    /// a definite "not a folder" and "not that volume" (ADR-0139). Every root runs on its own thread and all are waited for against one
     /// deadline, so a check takes at most the limit however many mounts hang. A check already running for the same
     /// root and recorded volume is joined, not repeated (a hung mount leaves one parked thread, not one per
     /// refresh); a record with another volume UUID starts its own check, so a joiner never takes an answer that was
     /// asked about a different drive.
-    fn online_all(&self, records: &[SourceRecord], limit: Duration) -> Vec<Option<bool>> {
+    fn online_all(&self, records: &[SourceRecord], limit: Duration) -> Vec<Option<RootState>> {
         let opts = self.options();
         let deadline = Instant::now() + limit;
         let mut slots = Vec::with_capacity(records.len());
@@ -538,9 +585,10 @@ impl Scanner {
                         map,
                         key: k,
                         slot: mine,
+                        answer: None,
                     };
                     let up =
-                        root_is_online(&fs, &guard.key.0, guard.key.1.as_deref(), probe.as_deref());
+                        root_state(&fs, &guard.key.0, guard.key.1.as_deref(), probe.as_deref());
                     guard.finish(up);
                 });
             if spawned.is_err() {
@@ -576,16 +624,32 @@ impl Scanner {
         // status; it reports the fresh one without storing it.
         let observer = self.catalog.is_observer();
         let mut fresh = HashMap::new();
+        let now = crate::pipeline::now_ms();
         for (r, up) in records.into_iter().zip(up) {
             let status = match up {
-                Some(true) => SourceStatus::Online,
-                Some(false) => SourceStatus::Offline,
+                Some(RootState::Online) => SourceStatus::Online,
+                Some(RootState::Missing | RootState::OtherVolume) => SourceStatus::Offline,
                 // No answer in time. A scan keeps the disk busy, so a slow answer then is not evidence the
                 // drive went away: the stored status stands (ADR-0136).
                 None if scanning => r.status,
                 None => SourceStatus::Offline,
             };
-            fresh.insert(r.id, status);
+            fresh.insert(r.id, (status, up == Some(RootState::OtherVolume)));
+            // Seen online (ADR-0139): stored at most once a minute, and never by an observer.
+            let seen = r
+                .device_hint
+                .as_deref()
+                .and_then(VolumeInfo::seen_from_hint);
+            if up == Some(RootState::Online)
+                && !observer
+                && seen.is_none_or(|s| now - s >= SEEN_EVERY_MS)
+            {
+                self.catalog.writer().submit(Command::SetSourceSeen {
+                    source: r.id,
+                    at_ms: now,
+                })?;
+                changed = true;
+            }
             if status != r.status && !observer {
                 self.catalog.writer().submit(Command::SetSourceStatus {
                     source: r.id,
@@ -599,8 +663,9 @@ impl Scanner {
         }
         let mut infos = self.sources()?;
         for s in &mut infos {
-            if let Some(status) = fresh.get(&s.id) {
+            if let Some((status, other_volume)) = fresh.get(&s.id) {
                 s.status = *status;
+                s.other_volume = *other_volume;
             }
         }
         Ok(infos)
@@ -646,6 +711,10 @@ impl Scanner {
             root: path_to_bytes(&root),
             volume_uuid: v.uuid.clone(),
             device_hint: Some(v.hint()),
+        })?;
+        self.catalog.writer().submit(Command::SetSourceSeen {
+            source: id,
+            at_ms: crate::pipeline::now_ms(),
         })?;
         self.catalog.writer().flush()?;
         Ok(SourceInfo::from_record(&self.record(id)?))
@@ -916,7 +985,14 @@ impl Scanner {
         // A drive that is spinning up or a share that is slow to answer gets the longer start limit.
         let ups = self.online_all(&records, opts.scan_start_check_timeout);
         for (r, online) in records.iter().zip(ups) {
-            let online = online.unwrap_or(false);
+            if online == Some(RootState::OtherVolume) {
+                log::warn!(
+                    "source {}: another volume is at {}; not scanned (re-link it if the drive moved)",
+                    r.id,
+                    path_from_bytes(&r.root).display()
+                );
+            }
+            let online = online == Some(RootState::Online);
             let root = path_from_bytes(&r.root);
             if !online && r.status == SourceStatus::Online {
                 self.catalog.writer().submit(Command::SetSourceStatus {
@@ -929,7 +1005,12 @@ impl Scanner {
                     status: SourceStatus::Online,
                 })?;
             }
-            let volume = source::volume_info(&root);
+            // An offline root is not asked again: the bounded check just gave up on it (ADR-0136).
+            let volume = if online {
+                source::volume_info(&root)
+            } else {
+                VolumeInfo::default()
+            };
             let device = match &opts.device_class {
                 Some(f) => f(&root),
                 None => volume.class,
@@ -966,15 +1047,28 @@ impl Scanner {
                     device_hint,
                 })?;
             }
+            if online {
+                self.catalog.writer().submit(Command::SetSourceSeen {
+                    source: r.id,
+                    at_ms: crate::pipeline::now_ms(),
+                })?;
+            }
+            // The volume the source's files are read from (ADR-0147): sources of one volume share an I/O lane.
+            let lane_volume = match &opts.lane_volume {
+                Some(f) => f(&root),
+                None => volume.uuid.clone().or_else(|| r.volume_uuid.clone()),
+            };
             sources.push(RunSource {
                 id: r.id,
                 root,
                 device,
+                volume: lane_volume,
                 offline: !online,
                 measure: source::measure_pending(r.fingerprint.as_deref()),
                 lost: AtomicBool::new(false),
                 symlinks_skipped: AtomicU64::new(0),
                 walk_errors: AtomicU64::new(0),
+                unread: Mutex::new(Vec::new()),
                 hidden_dirs_skipped: AtomicU64::new(0),
             });
         }
@@ -995,6 +1089,7 @@ impl Scanner {
             },
             sources,
             changed_during_scan: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
             retries_exhausted: AtomicU64::new(0),
             groups: self.groups.clone(),
             classifier_hash: opts.classifier.stable_hash(),
@@ -1005,6 +1100,12 @@ impl Scanner {
             fill_failed: AtomicU64::new(0),
             skipped_offline: AtomicU64::new(0),
             posters,
+            problems: Mutex::new(Vec::new()),
+        });
+        // A reader waiting for a buffer slot reaches its checkpoint the moment the run is paused or cancelled.
+        ctx.ctl.on_interrupt({
+            let budget = ctx.budget.clone();
+            move || budget.wake()
         });
         let thread = std::thread::Builder::new()
             .name(format!("ps-scan-run-{run}"))
@@ -1153,4 +1254,39 @@ fn zone_of(opts: &ScanOptions) -> Arc<dyn ps_media::LocalZone> {
     opts.zone
         .clone()
         .unwrap_or_else(|| Arc::new(ps_media::date::os::OsZone))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished check leaves the table before anyone can read its answer: while the table is held, the answer
+    /// is not there yet, and once it is, the table no longer has the check (so the next refresh starts a new one).
+    #[test]
+    fn a_check_answer_is_published_after_the_check_left_the_table() {
+        let map: Arc<Mutex<HashMap<CheckKey, Arc<CheckSlot>>>> = Arc::default();
+        let key: CheckKey = (PathBuf::from("/drive"), None);
+        let slot = Arc::new(CheckSlot::default());
+        map.lock().insert(key.clone(), slot.clone());
+        let guard = CheckGuard {
+            map: map.clone(),
+            key: key.clone(),
+            slot: slot.clone(),
+            answer: None,
+        };
+        let table = map.lock();
+        let check = std::thread::spawn(move || guard.finish(RootState::Online));
+        {
+            let mut up = slot.up.lock();
+            let waited = slot
+                .done
+                .wait_for(&mut up, Duration::from_millis(100))
+                .timed_out();
+            assert!(waited && up.is_none(), "published while in the table");
+        }
+        drop(table);
+        check.join().expect("check");
+        assert_eq!(*slot.up.lock(), Some(RootState::Online));
+        assert!(!map.lock().contains_key(&key));
+    }
 }

@@ -492,19 +492,76 @@ fn print_summary(run: ScanRunId, s: &RunSummary, refresh: bool) {
             g.groups, g.grouped_files, g.suggestions, g.changed, g.elapsed_ms
         );
     }
+    for l in unread_lines(s) {
+        println!("{l}");
+    }
+    for p in &s.problems {
+        println!("problem: {p}");
+    }
     if !s.incomplete_sources.is_empty() {
         println!(
-            "incomplete (offline) sources: {}; run `photosquirrel-cli scan --resume` when they are back",
+            "{}: {}; run `photosquirrel-cli scan --resume` {}",
+            if s.problems.is_empty() {
+                "incomplete (offline) sources"
+            } else {
+                "incomplete sources"
+            },
             s.incomplete_sources
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            if s.problems.is_empty() {
+                "when they are back"
+            } else {
+                "to finish them"
+            }
         );
     }
     if s.status == RunStatus::Cancelled {
         println!("resume with: photosquirrel-cli scan --resume");
     }
+}
+
+/// The summary lines about folders (or entries) the scan could not read: how many, that the photos under them were
+/// left as they are, and their names per source (the first ones the summary holds).
+pub(crate) fn unread_lines(s: &RunSummary) -> Vec<String> {
+    let total: u64 = s.sources.iter().map(|x| x.walk_errors).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let kept = s.diff.unread;
+    let mut out = vec![format!(
+        "{} could not be read: {} under {} left as {} (not marked missing). Scan again once {} can be read.",
+        if total == 1 {
+            "1 folder".to_owned()
+        } else {
+            format!("{total} folders")
+        },
+        if kept == 1 {
+            "the 1 catalogued file".to_owned()
+        } else {
+            format!("the {kept} catalogued files")
+        },
+        match (total == 1, kept == 1) {
+            (true, true) => "it was",
+            (true, false) => "it were",
+            (false, true) => "them was",
+            (false, false) => "them were",
+        },
+        if kept == 1 { "it is" } else { "they are" },
+        if total == 1 { "it" } else { "they" },
+    )];
+    for x in &s.sources {
+        for p in &x.unread {
+            out.push(format!("  not read: source {}: {p}", x.source));
+        }
+        let more = x.walk_errors.saturating_sub(x.unread.len() as u64);
+        if more > 0 {
+            out.push(format!("  not read: source {}: and {more} more", x.source));
+        }
+    }
+    out
 }
 
 /// The summary lines about photos without a preview because their decoder is missing (ADR-0091): per format,

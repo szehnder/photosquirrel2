@@ -121,6 +121,36 @@ impl Readers {
         })
     }
 
+    /// The shot-quality score another file with the same content already has at the current version (ADR-0144:
+    /// the scores are made from the stored thumbnail, which files of one content share). `Some(None)`: such a file
+    /// was tried and has no score. `None`: no file of this content is scored.
+    pub fn shot_quality_of_content(&self, id: &ContentId) -> Result<Option<Option<ShotQuality>>> {
+        use rusqlite::OptionalExtension;
+        self.with(|c| {
+            let row = c
+                .prepare_cached(
+                    "SELECT sharpness, clipped_high, clipped_low FROM file
+                     WHERE content_id = ?1 AND coalesce(identity_kind, 0) = ?2 AND shot_quality_version = ?3
+                     ORDER BY id LIMIT 1",
+                )?
+                .query_row(params![&id.digest[..], kind_code(id), SHOT_QUALITY_VERSION], |r| {
+                    Ok((
+                        r.get::<_, Option<f64>>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        r.get::<_, Option<f64>>(2)?,
+                    ))
+                })
+                .optional()?;
+            Ok(row.map(|(s, h, l)| {
+                s.map(|s| ShotQuality {
+                    sharpness: s as f32,
+                    clipped_high: h.unwrap_or(0.0) as f32,
+                    clipped_low: l.unwrap_or(0.0) as f32,
+                })
+            }))
+        })
+    }
+
     /// Up to `limit` files with a stored thumbnail and no shot-quality score of the current version, with their
     /// content identity (the thumbnail key), smallest id first after `after`.
     pub fn unscored_shots(&self, after: FileId, limit: u32) -> Result<Vec<(FileId, ContentId)>> {

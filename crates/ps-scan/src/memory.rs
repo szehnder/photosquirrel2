@@ -38,10 +38,19 @@ pub struct ByteBudget {
     peak_bytes: AtomicU64,
     peak_per_reader: AtomicU64,
     used: AtomicU64,
+    /// Counts [`ByteBudget::wake`] calls: a waiter that sees it change runs its check instead of waiting.
+    woken: AtomicU64,
+    /// How long a waiter waits for a release or a wake before it runs its check anyway.
+    poll: Duration,
 }
 
 impl ByteBudget {
     pub fn new(cap: u64) -> Arc<ByteBudget> {
+        ByteBudget::with_poll(cap, Duration::from_millis(20))
+    }
+
+    /// [`ByteBudget::new`] with another fallback interval between a waiter's checks (tests).
+    pub fn with_poll(cap: u64, poll: Duration) -> Arc<ByteBudget> {
         Arc::new(ByteBudget {
             cap: cap.max(1),
             state: Mutex::new(State::default()),
@@ -49,7 +58,21 @@ impl ByteBudget {
             peak_bytes: AtomicU64::new(0),
             peak_per_reader: AtomicU64::new(0),
             used: AtomicU64::new(0),
+            woken: AtomicU64::new(0),
+            poll,
         })
+    }
+
+    /// Make every waiter run its check now: called when the run is paused or cancelled
+    /// ([`crate::control::Control::on_interrupt`]), so a reader waiting for a buffer slot parks or gives up at once
+    /// instead of at the end of its wait. A reader that was busy for up to 20 ms after a pause was most of the
+    /// pause latency (docs/performance.md, "Control latency").
+    pub fn wake(&self) {
+        // Under the lock: a waiter between its check and its wait holds it, and sees the count change.
+        let st = self.state.lock();
+        self.woken.fetch_add(1, Ordering::Release);
+        drop(st);
+        self.cv.notify_all();
     }
 
     pub fn cap(&self) -> u64 {
@@ -58,7 +81,8 @@ impl ByteBudget {
 
     /// Wait until `bytes` fit under the cap and `reader` has a free slot, then take them. A single request
     /// larger than the cap is granted when nothing else is in flight. `check` runs between attempts without
-    /// any lock held (it may park the thread while the run is paused); its error aborts the wait.
+    /// any lock held (it may park the thread while the run is paused); its error aborts the wait. A waiter runs
+    /// it again after a release, after a [`ByteBudget::wake`] and at the latest after the fallback interval.
     pub fn acquire(
         self: &Arc<Self>,
         bytes: u64,
@@ -66,6 +90,7 @@ impl ByteBudget {
         check: &dyn Fn() -> Result<(), Cancelled>,
     ) -> Result<BufferPermit, Cancelled> {
         loop {
+            let woken = self.woken.load(Ordering::Acquire);
             check()?;
             let mut st = self.state.lock();
             let slots = st.per_reader.get(&reader).copied().unwrap_or(0);
@@ -84,7 +109,10 @@ impl ByteBudget {
                     reader,
                 });
             }
-            self.cv.wait_for(&mut st, Duration::from_millis(20));
+            // A wake since the check: the run's state changed after it was read; check again, do not wait.
+            if self.woken.load(Ordering::Acquire) == woken {
+                self.cv.wait_for(&mut st, self.poll);
+            }
         }
     }
 
@@ -333,6 +361,51 @@ mod tests {
         // Oversized requests are granted alone.
         let ctl2 = Control::new();
         assert!(b.acquire(1000, (2, 0), &|| ctl2.checkpoint()).is_ok());
+    }
+
+    /// A reader waiting for a slot is woken by a pause or a cancel, not by the end of its wait: here the wait
+    /// would last ten minutes.
+    #[test]
+    fn a_pause_or_cancel_wakes_a_reader_waiting_for_a_slot() {
+        use crate::control::Control;
+        for cancel in [false, true] {
+            let b = ByteBudget::with_poll(100, Duration::from_secs(600));
+            let ctl = Arc::new(Control::new());
+            ctl.on_interrupt({
+                let b = b.clone();
+                move || b.wake()
+            });
+            let held = b.acquire(100, (0, 0), &|| ctl.checkpoint()).expect("held");
+            let (b2, ctl2) = (b.clone(), ctl.clone());
+            let waiter = std::thread::spawn(move || {
+                let busy = ctl2.busy();
+                b2.acquire(50, (0, 1), &|| busy.checkpoint())
+                    .map(|p| p.bytes())
+            });
+            let t0 = std::time::Instant::now();
+            while ctl.busy_count() != 1 {
+                assert!(t0.elapsed() < Duration::from_secs(10), "the waiter started");
+                std::thread::yield_now();
+            }
+            // Let it reach its wait (it is woken either way: the count of wakes is read before the check).
+            std::thread::sleep(Duration::from_millis(20));
+            let t0 = std::time::Instant::now();
+            if cancel {
+                ctl.cancel();
+                assert!(waiter.join().expect("join").is_err());
+            } else {
+                ctl.pause();
+                // Parked in its checkpoint: no longer busy.
+                while ctl.busy_count() != 0 {
+                    assert!(t0.elapsed() < Duration::from_secs(10), "the waiter parked");
+                    std::thread::yield_now();
+                }
+                ctl.resume();
+                drop(held);
+                assert_eq!(waiter.join().expect("join"), Ok(50));
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        }
     }
 }
 

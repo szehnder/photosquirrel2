@@ -212,7 +212,7 @@ impl QuarantineIndex {
 }
 
 impl<'a> Exports<'a> {
-    fn catalog(&self) -> &'a Arc<Catalog> {
+    pub(crate) fn catalog(&self) -> &'a Arc<Catalog> {
         self.svc.engine().catalog()
     }
 
@@ -237,6 +237,11 @@ impl<'a> Exports<'a> {
                         .unwrap_or_else(|| root.display().to_string()),
                     root,
                     online,
+                    // What to connect (ADR-0139): the volume's label, kept in the device hint.
+                    label: s
+                        .device_hint
+                        .as_deref()
+                        .and_then(ps_scan::source::VolumeInfo::label_from_hint),
                 }
             })
             .collect();
@@ -309,6 +314,8 @@ impl<'a> Exports<'a> {
                 rel_path: rec.key.path.clone(),
                 // The catalog identity: whether an earlier member's library copy covers the group (ADR-0092).
                 content: rec.identity,
+                // Read from the quarantine folder when it stands in for an offline keeper (ADR-0140).
+                read_from: quarantine.of(&rec.key, &rec.stat),
             })
         };
         // Sidecar content (ADR-0021, advisory): the effective insight, the AI result with the user's
@@ -410,7 +417,7 @@ impl<'a> Exports<'a> {
         Ok(ExportInput { sources, units })
     }
 
-    fn normalized(root: &Path) -> Result<PathBuf> {
+    pub(crate) fn normalized(root: &Path) -> Result<PathBuf> {
         ps_export::library::normalize(root).map_err(|source| ExportError::Library {
             path: root.to_path_buf(),
             source,
@@ -595,7 +602,7 @@ impl<'a> Exports<'a> {
     }
 
     /// The thresholds of the library's last export when it was of the best of each stack only.
-    fn library_best_of(&self, root: &Path) -> Result<Option<ps_model::StackThresholds>> {
+    pub(crate) fn library_best_of(&self, root: &Path) -> Result<Option<ps_model::StackThresholds>> {
         let key = path_to_bytes(root);
         let r = self.catalog().read();
         let Some(lib) = r.export_libraries()?.into_iter().find(|l| l.root == key) else {
@@ -626,6 +633,17 @@ impl<'a> Exports<'a> {
         checks: &HashMap<ps_model::RelPath, ps_export::CopyCheck>,
         picks_only: Option<ps_model::StackThresholds>,
     ) -> Result<(Vec<FileFacts>, Vec<FileDisposition>)> {
+        let (files, d, _) = self.derive_parts(ledger, checks, picks_only)?;
+        Ok((files, d))
+    }
+
+    /// [`Self::derive_with`], with the duplicate groups the dispositions were derived from.
+    pub(crate) fn derive_parts(
+        &self,
+        ledger: &[LedgerEntry],
+        checks: &HashMap<ps_model::RelPath, ps_export::CopyCheck>,
+        picks_only: Option<ps_model::StackThresholds>,
+    ) -> Result<(Vec<FileFacts>, Vec<FileDisposition>, Vec<GroupFacts>)> {
         let not_picked: HashSet<FileId> = match picks_only {
             Some(t) => {
                 let shots = self.not_picked_shots(t)?;
@@ -681,7 +699,7 @@ impl<'a> Exports<'a> {
             ledger,
             checks,
         });
-        Ok((files, d))
+        Ok((files, d, groups))
     }
 
     /// The completion report (per source and folder) for `library`, or the last library used.

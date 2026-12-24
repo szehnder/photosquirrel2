@@ -506,7 +506,7 @@ impl ExportView {
                             "every source is online".into()
                         } else {
                             format!(
-                                "offline: {}",
+                                "connect: {}",
                                 plan.unavailable_sources
                                     .iter()
                                     .map(|(n, c)| format!("{n} ({})", format_count(*c)))
@@ -592,6 +592,8 @@ impl ExportView {
             || plan.modified > 0
             || self.settings.recopy_modified
             || plan.date_note.is_some()
+            || plan.substituted_note.is_some()
+            || !plan.unavailable_sources.is_empty()
             || plan.earlier_rules_note.is_some()
             || !plan.better_copies.is_empty()
             || !plan.warnings.is_empty();
@@ -807,6 +809,34 @@ impl ExportView {
                         .child(note),
                 )
             })
+            // Offline keepers (ADR-0140): what is read from an identical copy, and what to connect for the rest.
+            .when_some(plan.substituted_note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .id("export-substituted-note")
+                        .test_support()
+                        .aria_label(SharedString::from(note.clone()))
+                        .w_full()
+                        .text_size(Tokens::text_xs())
+                        .text_color(colors.text_muted)
+                        .child(note),
+                )
+            })
+            .when_some(
+                crate::scan_backend::connect_note(&plan.unavailable_sources),
+                |d, note| {
+                    d.child(
+                        div()
+                            .id("export-connect-note")
+                            .test_support()
+                            .aria_label(SharedString::from(note.clone()))
+                            .w_full()
+                            .text_size(Tokens::text_xs())
+                            .text_color(colors.text_muted)
+                            .child(note),
+                    )
+                },
+            )
             .when_some(plan.earlier_rules_note.clone(), |d, note| {
                 d.child(
                     div()
@@ -1586,6 +1616,8 @@ mod tests {
             sidecar_files: 0,
             unavailable: 0,
             unavailable_sources: Vec::new(),
+            substituted: 0,
+            substituted_note: None,
             already_exported: 0,
             modified: 0,
             free_bytes: None,

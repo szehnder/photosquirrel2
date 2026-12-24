@@ -163,6 +163,12 @@ impl SourceFs {
     pub fn read_dir_cached(&self, dir: &Path, ids: &mut IdCache) -> io::Result<Vec<DirEntryInfo>> {
         if let Some(i) = &self.instr {
             i.read_dirs.fetch_add(1, Ordering::Relaxed);
+            if i.deny_list.lock().iter().any(|d| d == dir) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "listing denied by instrumentation",
+                ));
+            }
         }
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -181,10 +187,21 @@ impl SourceFs {
             };
             let name = entry.file_name();
             // `DirEntry::metadata` does not traverse symlinks.
+            let mut denied = false;
             if let Some(i) = &self.instr {
                 i.entry_stats.fetch_add(1, Ordering::Relaxed);
+                let deny = i.deny_entry.lock();
+                denied = !deny.is_empty() && deny.contains(&dir.join(&name));
             }
-            match entry.metadata() {
+            let meta = if denied {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "stat denied by instrumentation",
+                ))
+            } else {
+                entry.metadata()
+            };
+            match meta {
                 Ok(m) => {
                     let ft = m.file_type();
                     let kind = if ft.is_symlink() {
@@ -461,6 +478,7 @@ impl Seek for SourceFile {
 impl Drop for SourceFile {
     fn drop(&mut self) {
         if let (Some(i), Some(p)) = (&self.instr, self.path.take()) {
+            i.open_now.fetch_sub(1, Ordering::AcqRel);
             i.record_bytes(p, self.read);
         }
     }
@@ -519,10 +537,19 @@ pub struct Instrumentation {
     mtime_shift: std::sync::atomic::AtomicI64,
     /// Paths whose `stat` stalls this long, simulating an unreachable network mount ([`Instrumentation::stall_stat`]).
     stalls: Mutex<Vec<(PathBuf, std::time::Duration)>>,
+    /// Folders whose listing fails ([`Instrumentation::deny_list`]) and entries whose stat fails in a listing
+    /// ([`Instrumentation::deny_entry`]).
+    deny_list: Mutex<Vec<PathBuf>>,
+    deny_entry: Mutex<Vec<PathBuf>>,
+    /// Files open now and the most that were open at once ([`Instrumentation::peak_open`]).
+    open_now: AtomicU64,
+    open_peak: AtomicU64,
 }
 
 impl Instrumentation {
     fn record_open(&self, path: &Path, file: &File) {
+        let now = self.open_now.fetch_add(1, Ordering::AcqRel) + 1;
+        self.open_peak.fetch_max(now, Ordering::AcqRel);
         let access = granted_access(file);
         self.opens.lock().push(OpenRecord {
             path: path.to_path_buf(),
@@ -534,6 +561,22 @@ impl Instrumentation {
     /// Make every later open of `path` fail with `PermissionDenied`, as an unreadable file would.
     pub fn deny_open(&self, path: &Path) {
         self.deny.lock().push(path.to_path_buf());
+    }
+
+    /// Make every later listing of the folder `dir` fail with `PermissionDenied`, as an unreadable folder would.
+    pub fn deny_list(&self, dir: &Path) {
+        self.deny_list.lock().push(dir.to_path_buf());
+    }
+
+    /// Make the stat of `path` fail in every later listing of its folder (the entry is listed with an error).
+    pub fn deny_entry(&self, path: &Path) {
+        self.deny_entry.lock().push(path.to_path_buf());
+    }
+
+    /// Forget every [`Instrumentation::deny_list`] and [`Instrumentation::deny_entry`]: the folders read again.
+    pub fn allow_listings(&self) {
+        self.deny_list.lock().clear();
+        self.deny_entry.lock().clear();
     }
 
     /// Make the file-id probe report `ids` for every device (ADR-0112). Unless [`Instrumentation::force_fat_time`]
@@ -601,6 +644,12 @@ impl Instrumentation {
         self.opens.lock().len()
     }
 
+    /// The most source files that were open at the same time since the last [`Instrumentation::reset`]: how many
+    /// readers were really in a volume's files at once.
+    pub fn peak_open(&self) -> u64 {
+        self.open_peak.load(Ordering::Acquire)
+    }
+
     /// Bytes read per file (accumulated when each handle closes).
     pub fn bytes_per_file(&self) -> HashMap<PathBuf, u64> {
         self.bytes.lock().clone()
@@ -628,6 +677,8 @@ impl Instrumentation {
     /// Forget everything recorded so far.
     pub fn reset(&self) {
         self.opens.lock().clear();
+        self.open_peak
+            .store(self.open_now.load(Ordering::Acquire), Ordering::Release);
         self.bytes.lock().clear();
         self.total_bytes.store(0, Ordering::Relaxed);
         self.read_dirs.store(0, Ordering::Relaxed);

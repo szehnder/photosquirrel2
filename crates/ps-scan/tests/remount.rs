@@ -308,7 +308,7 @@ fn scenario_sources_exfat_source_shows_unstable_file_ids() {
         .find(|s| s.id == added.id)
         .and_then(|s| s.device_hint)
         .expect("hint");
-    assert!(hint.ends_with(";ids=unstable"), "{hint}");
+    assert!(hint.split(';').any(|part| part == "ids=unstable"), "{hint}");
 
     // The scan's volume check records a change (a source added before ADR-0112, or a re-formatted drive).
     env.instr.force_ids(IdStability::Stable);

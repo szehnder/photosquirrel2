@@ -40,6 +40,12 @@ pub struct SourceRow {
     /// A scan run that covered the source completed (fill jobs aside). `false`: "Not scanned yet", or a first scan
     /// that never finished; the Sources view's primary action scans these first.
     pub first_scan_done: bool,
+    /// The label of the source's volume ("Backup 2014"), when it has one (ADR-0139).
+    pub volume_label: Option<String>,
+    /// When the source's root was last found online (ADR-0139).
+    pub last_seen_ms: Option<i64>,
+    /// Another drive is mounted at the source's path (ADR-0139): offline, and a re-link is what brings it back.
+    pub other_volume: bool,
 }
 
 impl SourceRow {
@@ -61,8 +67,14 @@ pub struct PlanPreview {
     pub collisions: u64,
     pub sidecar_files: u64,
     pub unavailable: u64,
-    /// Offline sources holding unavailable keepers, with their counts.
+    /// The drives to connect for the unavailable keepers, each with the files it would make readable: the
+    /// keepers' own (offline) sources and offline sources holding identical copies, by volume label when
+    /// recorded (ADR-0140).
     pub unavailable_sources: Vec<(String, u64)>,
+    /// Planned files read from a byte-identical copy because their keeper's source is offline (ADR-0140).
+    pub substituted: u64,
+    /// "3 files are read from an identical copy because their best copy's drive is offline (…)".
+    pub substituted_note: Option<String>,
     pub already_exported: u64,
     /// Library copies changed by another app since the export: reported, not copied again (ADR-0046).
     pub modified: u64,
@@ -196,6 +208,48 @@ pub struct DrillQuery {
     pub disposition: Disposition,
 }
 
+/// A drive as the app names it: `“Backup 2014” (drive-b)`, or `drive-b` without a label (ADR-0139).
+pub fn drive_text(name: &str, volume_label: Option<&str>) -> String {
+    match volume_label {
+        Some(l) if l != name => format!("“{l}” ({name})"),
+        _ => name.to_owned(),
+    }
+}
+
+/// "3 files are read from an identical copy because their best copy's drive is offline (“Backup 2014” (drive-b)).
+/// The library copy is the same.", or `None` for none (ADR-0140).
+pub fn substituted_note(n: u64, drives: &[String]) -> Option<String> {
+    (n > 0).then(|| {
+        let what = if n == 1 {
+            "1 file is read from an identical copy because its best copy's drive is offline".to_owned()
+        } else {
+            format!(
+                "{n} files are read from an identical copy because their best copy's drive is offline"
+            )
+        };
+        let of = if drives.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", drives.join(", "))
+        };
+        format!("{what}{of}. The library copy is the same.")
+    })
+}
+
+/// "Connect to export the rest: “Backup 2014” (drive-b) (96)", or `None` when nothing is unavailable.
+pub fn connect_note(drives: &[(String, u64)]) -> Option<String> {
+    (!drives.is_empty()).then(|| {
+        format!(
+            "Connect to export the rest: {}",
+            drives
+                .iter()
+                .map(|(d, n)| format!("{d} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
 /// "3 exported copies are filed under earlier date rules and stay where they are", or `None` for none.
 pub fn earlier_rules_note(n: u64) -> Option<String> {
     (n > 0).then(|| {
@@ -271,6 +325,12 @@ pub trait ScanBackend: Send + Sync + 'static {
         query: &DrillQuery,
         limit: usize,
     ) -> anyhow::Result<Vec<DrillRow>>;
+
+    /// Every source's drive summary (ADR-0143): what on it exists nowhere else and whether it is safe to wipe,
+    /// from the catalog (no source is read). Slow on a large catalog: call it on a background task.
+    fn drive_summaries(&self) -> anyhow::Result<Vec<DriveSummaryRow>> {
+        Ok(Vec::new())
+    }
 
     // ---- cleanup (change `quarantine-cleanup`; ADR-0024, ADR-0061) ----
 
@@ -573,6 +633,32 @@ fn cleanup_review_of(
     }
 }
 
+/// How a drive summary's headline reads (ADR-0143).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryTone {
+    /// Every photo has a verified copy in the library.
+    Safe,
+    /// Every photo exists elsewhere, some only as identical copies on other drives.
+    Copies,
+    /// Photos exist only here.
+    NotSafe,
+    /// Not scanned, not examined or otherwise not known.
+    Unknown,
+}
+
+/// One source's drive summary as the Sources view shows it (ADR-0143).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveSummaryRow {
+    pub id: SourceId,
+    /// The one-line statement; says "safe to wipe" only when it is.
+    pub headline: String,
+    /// The statements under it.
+    pub breakdown: Vec<String>,
+    /// Photos that are only on this drive (the Library link is offered when there are any).
+    pub only_here: u64,
+    pub tone: SummaryTone,
+}
+
 pub type SharedScanBackend = Arc<dyn ScanBackend>;
 
 /// Display name of a source root.
@@ -642,6 +728,9 @@ impl ScanBackend for CatalogBackend {
                 files,
                 finished,
                 first_scan_done,
+                volume_label: s.volume_label,
+                last_seen_ms: s.last_seen_ms,
+                other_volume: s.other_volume,
             });
         }
         Ok(out)
@@ -742,12 +831,16 @@ impl ScanBackend for CatalogBackend {
             None
         };
         let (plan, input) = scan.exports().plan(library, settings)?;
-        let mut offline: HashMap<String, u64> = HashMap::new();
-        for u in &plan.unavailable {
-            *offline.entry(u.source_name.clone()).or_default() += 1;
-        }
-        let mut unavailable_sources: Vec<(String, u64)> = offline.into_iter().collect();
-        unavailable_sources.sort();
+        let unavailable_sources: Vec<(String, u64)> = plan
+            .drives_to_connect()
+            .iter()
+            .map(|(d, n)| (drive_text(&d.name, d.volume_label.as_deref()), *n))
+            .collect();
+        let substituted_drives: Vec<String> = plan
+            .substituted_by_drive()
+            .iter()
+            .map(|(d, _)| drive_text(&d.name, d.volume_label.as_deref()))
+            .collect();
         let examples = plan
             .files()
             .take(PLAN_ROWS_LIMIT)
@@ -776,6 +869,8 @@ impl ScanBackend for CatalogBackend {
             sidecar_files: plan.totals.sidecars,
             unavailable: plan.totals.unavailable,
             unavailable_sources,
+            substituted: plan.totals.substituted,
+            substituted_note: substituted_note(plan.totals.substituted, &substituted_drives),
             already_exported: plan.totals.already_exported,
             modified: plan.totals.modified,
             free_bytes: plan.free_bytes,
@@ -862,6 +957,27 @@ impl ScanBackend for CatalogBackend {
             stopped: report.stopped.as_ref().map(ToString::to_string),
             elapsed_ms: report.elapsed.as_millis() as u64,
         })
+    }
+
+    fn drive_summaries(&self) -> anyhow::Result<Vec<DriveSummaryRow>> {
+        use ps_service::drive_summary::Standing;
+        let report = self.scan()?.exports().drive_summary(None)?;
+        Ok(report
+            .drives
+            .iter()
+            .map(|row| DriveSummaryRow {
+                id: row.drive.id,
+                headline: report.headline(row),
+                breakdown: report.breakdown(row),
+                only_here: row.summary.only_here.count,
+                tone: match row.standing() {
+                    Standing::Safe => SummaryTone::Safe,
+                    Standing::Copies => SummaryTone::Copies,
+                    Standing::NotSafe => SummaryTone::NotSafe,
+                    Standing::Unknown => SummaryTone::Unknown,
+                },
+            })
+            .collect())
     }
 
     fn report(&self, library: Option<&Path>, verify: bool) -> anyhow::Result<Option<ReportData>> {
@@ -1130,6 +1246,12 @@ pub struct DemoBackend {
     pub sources_calls: std::sync::atomic::AtomicUsize,
     /// Every `sources` call blocks this long first, as a root check that waits on a network mount (tests; a real sleep).
     pub sources_delay: Mutex<std::time::Duration>,
+    /// Volume facts of simulated sources (ADR-0139): label, last seen, another drive at the path (tests).
+    pub drives: Mutex<HashMap<SourceId, (Option<String>, Option<i64>, bool)>>,
+    /// Drive summaries of simulated sources (ADR-0143; tests).
+    pub summaries: Mutex<Vec<DriveSummaryRow>>,
+    /// `drive_summaries` calls received (tests).
+    pub summary_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// An in-memory cleanup run for [`DemoBackend`]: selecting and discarding change only these rows.
@@ -1284,6 +1406,9 @@ impl DemoBackend {
             start_busy: Mutex::new(None),
             sources_calls: std::sync::atomic::AtomicUsize::new(0),
             sources_delay: Mutex::new(std::time::Duration::ZERO),
+            drives: Mutex::new(HashMap::new()),
+            summaries: Mutex::new(Vec::new()),
+            summary_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1604,28 +1729,36 @@ impl ScanBackend for DemoBackend {
             Self::lock(&self.never_scanned).retain(|id| !last.contains(id));
         }
         let never = Self::lock(&self.never_scanned).clone();
+        let drives = Self::lock(&self.drives).clone();
         Ok(self
             .scan
             .sources()
             .into_iter()
-            .map(|s| SourceRow {
-                first_scan_done: !never.contains(&s.id),
-                id: s.id,
-                name: s.name.clone(),
-                root: Self::lock(&self.roots)
-                    .get(&s.id)
-                    .cloned()
-                    .unwrap_or_else(|| demo_root(&s.name)),
-                online: s.online,
-                device: s.device,
-                last_scan_ms: (!never.contains(&s.id)).then(|| now_ms() - s.id.0 * 86_400_000 * 3),
-                files: if never.contains(&s.id) { 0 } else { s.files },
-                finished: if never.contains(&s.id) {
-                    0
-                } else {
-                    s.files - s.files / (3 + s.id.0 as u64 * 4)
+            .map(|s| (drives.get(&s.id).cloned().unwrap_or_default(), s))
+            .map(
+                |((volume_label, last_seen_ms, other_volume), s)| SourceRow {
+                    volume_label,
+                    last_seen_ms,
+                    other_volume,
+                    first_scan_done: !never.contains(&s.id),
+                    id: s.id,
+                    name: s.name.clone(),
+                    root: Self::lock(&self.roots)
+                        .get(&s.id)
+                        .cloned()
+                        .unwrap_or_else(|| demo_root(&s.name)),
+                    online: s.online,
+                    device: s.device,
+                    last_scan_ms: (!never.contains(&s.id))
+                        .then(|| now_ms() - s.id.0 * 86_400_000 * 3),
+                    files: if never.contains(&s.id) { 0 } else { s.files },
+                    finished: if never.contains(&s.id) {
+                        0
+                    } else {
+                        s.files - s.files / (3 + s.id.0 as u64 * 4)
+                    },
                 },
-            })
+            )
             .collect())
     }
 
@@ -1770,7 +1903,9 @@ impl ScanBackend for DemoBackend {
             collisions: 214,
             sidecar_files: if settings.sidecars { 12_418 } else { 0 },
             unavailable: 96,
-            unavailable_sources: vec![("USB · Backup 2014".into(), 96)],
+            unavailable_sources: vec![("“Backup 2014” (USB · Backup 2014)".into(), 96)],
+            substituted: 3,
+            substituted_note: substituted_note(3, &["“Backup 2014” (USB · Backup 2014)".to_owned()]),
             already_exported: 3_051,
             modified: 0,
             free_bytes: free,
@@ -1849,6 +1984,12 @@ impl ScanBackend for DemoBackend {
             r.verified = verify;
             r
         }))
+    }
+
+    fn drive_summaries(&self) -> anyhow::Result<Vec<DriveSummaryRow>> {
+        self.summary_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Self::lock(&self.summaries).clone())
     }
 
     fn drill(&self, _: &Path, q: &DrillQuery, limit: usize) -> anyhow::Result<Vec<DrillRow>> {

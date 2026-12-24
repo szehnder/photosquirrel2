@@ -172,7 +172,7 @@ fn scenario_settings_privacy_group_shows_the_state(cx: &mut TestAppContext) {
 fn scenario_settings_search_finds_the_privacy_settings(cx: &mut TestAppContext) {
     init_app(cx, Arc::new(FakeBackend::default()), None);
     let (shell, mut cx) = open(cx);
-    cx.simulate_keystrokes("ctrl-,");
+    cx.simulate_keystrokes("secondary-,");
     cx.simulate_input("telemetry");
     cx.run_until_parked();
     let settings = cx.update(|_, cx| shell.read(cx).settings_window().cloned().unwrap());

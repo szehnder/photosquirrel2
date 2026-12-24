@@ -378,29 +378,57 @@ fn scenario_export_live_photo_pair_kept_together() {
 #[test]
 fn scenario_export_offline_source_files_deferred() {
     let c = small_corpus();
-    let drive = c.truth.drives[1].clone();
-    let m = corpus_model(c, &[], &[drive.as_str()]);
+    // Every drive but the first is offline.
+    let drives: Vec<&str> = c.truth.drives[1..].iter().map(String::as_str).collect();
+    let m = corpus_model(c, &[], &drives);
     let lib_dir = scratch("offline");
     let lib = lib_dir.path().join("library");
     let p = plan(&m.input, &[], &lib, &FsLibrary::new(&lib), google()).expect("plan");
-    let off = m
+    let off: Vec<ps_model::SourceId> = m
         .input
         .sources
         .iter()
-        .find(|s| s.name == drive)
-        .expect("source")
-        .id;
+        .filter(|s| !s.online)
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(off.len(), drives.len());
+    // A keeper-set file on an offline drive is read from a byte-identical copy on the online drive when there
+    // is one (ADR-0140); a unit with a file that has none stays unavailable, whole.
+    let readable = |u: &ps_export::ExportUnit, f: &ps_export::KeeperFile| {
+        !off.contains(&f.source)
+            || u.copies.iter().any(|c| {
+                c.file != f.file && !off.contains(&c.source) && c.content == Some(f.content)
+            })
+    };
+    let deferred = |u: &&ps_export::ExportUnit| u.files.iter().any(|f| !readable(u, f));
     let expected_off: usize = m
         .input
         .units
         .iter()
-        .filter(|u| u.files.iter().any(|f| f.source == off))
+        .filter(deferred)
         .map(|u| u.files.len())
         .sum();
+    let expected_sub = m
+        .input
+        .units
+        .iter()
+        .filter(|u| !deferred(u))
+        .flat_map(|u| u.files.iter())
+        .filter(|f| off.contains(&f.source))
+        .count() as u64;
     assert!(expected_off > 0);
+    assert!(
+        expected_sub > 0,
+        "the corpus has exact copies across drives"
+    );
     assert_eq!(p.unavailable.len(), expected_off);
-    assert!(p.unavailable.iter().all(|u| u.source_name == drive));
-    assert!(p.files().all(|f| f.source != off));
+    assert!(
+        p.unavailable
+            .iter()
+            .all(|u| u.readable || off.contains(&u.source))
+    );
+    assert_eq!(p.totals.substituted, expected_sub);
+    assert!(p.files().all(|f| !off.contains(&f.source)));
     let mut ledger = MemoryLedger::new();
     let r = execute(
         &p,
@@ -421,12 +449,7 @@ fn scenario_export_offline_source_files_deferred() {
         ledger: &entries,
         checks: &checks,
     });
-    for u in m
-        .input
-        .units
-        .iter()
-        .filter(|u| u.files.iter().any(|f| f.source == off))
-    {
+    for u in m.input.units.iter().filter(deferred) {
         for f in &u.files {
             let x = d.iter().find(|x| x.file == f.file).expect("disposition");
             assert_eq!(x.disposition, ps_model::Disposition::Pending);
@@ -526,6 +549,7 @@ fn scenario_export_copy_named_keeper_gets_the_clean_name() {
         source: small.source,
         rel_path: small.rel_path.clone(),
         content: Some(small.content),
+        read_from: None,
     });
     let input = s.input(vec![u]);
     let lib = s.library();

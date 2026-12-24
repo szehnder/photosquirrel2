@@ -481,7 +481,9 @@ fn scenario_scan_control_killed_scan_becomes_interrupted() {
     }
 }
 
-/// The child of the kill test: scans the corpus slowly, reports once a tenth is done, then waits to die.
+/// The child of the kill test: scans the corpus slowly, reports once a tenth is done, then waits to die. The delay
+/// per file, not the decoding, is what keeps the scan alive for the parent's 400 ms: many of the corpus's files are
+/// byte copies of each other, which are not decoded (ADR-0144), and 2 ms per file left the scan about that long.
 #[test]
 #[ignore = "child process of scenario_scan_control_killed_scan_becomes_interrupted"]
 fn kill_child() {
@@ -492,7 +494,7 @@ fn kill_child() {
     let s = Scanner::open(
         Path::new(&dir),
         ScanOptions {
-            read_delay: Some(Duration::from_millis(2)),
+            read_delay: Some(Duration::from_millis(25)),
             ..ScanOptions::default()
         },
     )
