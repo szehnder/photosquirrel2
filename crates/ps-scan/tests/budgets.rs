@@ -224,6 +224,35 @@ fn scenario_scan_control_control_latency_within_budget() {
     let trials = env_count("PS_SCAN_LATENCY_TRIALS", 20, 20);
     let lat = control_latencies(trials, false);
     println!("control latencies: {lat:?}");
+    // On stderr too: `cargo xtask bench` shows a test's stderr and keeps its stdout for the measure lines.
+    eprintln!("    control latencies (even trials cancel, odd trials pause): {lat:?}");
+    // The Linux runner measured a p95 near 60 ms where the parent commit measured 21 ms, and no Mac reproduces it.
+    // Until the cause is known, the release run on CI Linux also measures the scan without the two changes that
+    // could have moved it (ADR-0144 reuse, ADR-0147 one lane per volume), on stderr and outside the budget.
+    if cfg!(target_os = "linux") && !cfg!(debug_assertions) && std::env::var_os("CI").is_some() {
+        for (what, opts) in [
+            (
+                "identical files decoded again",
+                ScanOptions {
+                    reuse_identical: false,
+                    ..ScanOptions::default()
+                },
+            ),
+            (
+                "a lane per source",
+                ScanOptions {
+                    lane_volume: Some(std::sync::Arc::new(|_: &Path| None)),
+                    ..ScanOptions::default()
+                },
+            ),
+        ] {
+            let lat = control_latencies_with(10, false, &opts);
+            eprintln!(
+                "    control latencies, {what}: p95 {:?} of {lat:?}",
+                p95_of(lat.clone())
+            );
+        }
+    }
     let p95 = p95_of(lat);
     budget("control-latency-p95", p95.as_secs_f64() * 1e3, "ms", 250.0);
 }
@@ -259,6 +288,10 @@ fn p95_of(mut lat: Vec<Duration>) -> Duration {
 /// Cancel (even trials) or pause (odd trials) a scan at a random moment of its analysis, `trials` times; the time
 /// until the scanner is idle. With `readers`, two threads read the catalog throughout.
 fn control_latencies(trials: usize, readers: bool) -> Vec<Duration> {
+    control_latencies_with(trials, readers, &ScanOptions::default())
+}
+
+fn control_latencies_with(trials: usize, readers: bool, opts: &ScanOptions) -> Vec<Duration> {
     let roots: Vec<PathBuf> = {
         let c = corpus();
         c.truth.drives.iter().map(|d| c.root.join(d)).collect()
@@ -266,7 +299,7 @@ fn control_latencies(trials: usize, readers: bool) -> Vec<Duration> {
     let mut lat = Vec::new();
     let mut seed = 0x5EEDu64;
     for trial in 0..trials {
-        let e = env();
+        let e = env_with(opts.clone());
         for r in &roots {
             e.add(r);
         }
