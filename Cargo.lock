@@ -6380,6 +6380,7 @@ dependencies = [
  "mozjpeg",
  "mozjpeg-sys",
  "nom-exif",
+ "png 0.18.1",
  "proptest",
  "ps-fixtures",
  "ps-media",

@@ -474,22 +474,128 @@ pub fn decode_generic(bytes: &[u8]) -> Result<RgbImage, DecodeError> {
         let img = reader
             .decode()
             .map_err(|e| DecodeError::Failed(e.to_string()))?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let data = rgba
-            .pixels()
-            .flat_map(|p| {
-                let a = u16::from(p[3]);
-                [p[0], p[1], p[2]].map(|c| ((u16::from(c) * a + 255 * (255 - a)) / 255) as u8)
-            })
-            .collect();
-        Ok(RgbImage {
-            width: w,
-            height: h,
-            data,
-        })
+        Ok(over_white(&img))
     })
     .unwrap_or_else(|| Err(DecodeError::Failed("image decoder failure".into())))
+}
+
+/// The pixels of a decoded `image` picture as 8-bit RGB, alpha composited over white.
+fn over_white(img: &image::DynamicImage) -> RgbImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let data = rgba
+        .pixels()
+        .flat_map(|p| {
+            let a = u16::from(p[3]);
+            [p[0], p[1], p[2]].map(|c| ((u16::from(c) * a + 255 * (255 - a)) / 255) as u8)
+        })
+        .collect();
+    RgbImage {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+/// Rows a PNG decode reads between two calls of its stop check.
+const PNG_ROWS_PER_STOP_CHECK: usize = 16;
+
+/// Decode a PNG like [`decode_generic`] (the same pixels, the same errors), calling `stop` every
+/// [`PNG_ROWS_PER_STOP_CHECK`] rows and once more before the pixels are converted, so a scan's pause or cancel
+/// reaches a PNG decode (ADR-0153); once it returns true the decode ends with [`DecodeError::Cancelled`].
+///
+/// The rows come from the `png` crate, configured as `image` configures it, and the finished buffer goes through
+/// `image`'s own conversions. An interlaced or animated PNG, one whose buffer is above the decode cap, and any
+/// file this path cannot read are left to [`decode_generic`], which decides as before, in one call.
+pub fn decode_png_with(bytes: &[u8], stop: &dyn Fn() -> bool) -> Result<RgbImage, DecodeError> {
+    match contain(|| png_rows(bytes, stop)) {
+        Some(Ok(Some(img))) => {
+            if stop() {
+                return Err(DecodeError::Cancelled);
+            }
+            contain(|| over_white(&img))
+                .ok_or_else(|| DecodeError::Failed("image decoder failure".into()))
+        }
+        Some(Err(DecodeError::Cancelled)) => Err(DecodeError::Cancelled),
+        // Not this path's kind of file, an error or a decoder panic: the one-call decode decides.
+        Some(Ok(None)) | Some(Err(_)) | None => decode_generic(bytes),
+    }
+}
+
+/// The picture of a plain (not interlaced, not animated) PNG, read row by row; `Ok(None)` for any other.
+fn png_rows(
+    bytes: &[u8],
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<image::DynamicImage>, DecodeError> {
+    use image::{DynamicImage, ImageBuffer};
+    let failed = |e: png::DecodingError| DecodeError::Failed(e.to_string());
+    // As `image::codecs::png::PngDecoder`: the allocation limit, text chunks read, 16-bit samples kept.
+    let mut decoder = png::Decoder::new_with_limits(
+        Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_DECODE_BYTES,
+        },
+    );
+    decoder.set_ignore_text_chunk(false);
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(failed)?;
+    let info = reader.info();
+    if info.interlaced || info.animation_control.is_some() || info.frame_control.is_some() {
+        return Ok(None);
+    }
+    let (w, h) = info.size();
+    let (colour, depth) = reader.output_color_type();
+    let (Some(len), Some(line)) = (reader.output_buffer_size(), reader.output_line_size(w)) else {
+        return Ok(None);
+    };
+    if len > MAX_DECODE_BYTES || line == 0 || len != line * h as usize {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return Ok(None);
+    }
+    buf.resize(len, 0u8);
+    for rows in buf.chunks_mut(line * PNG_ROWS_PER_STOP_CHECK) {
+        if stop() {
+            return Err(DecodeError::Cancelled);
+        }
+        for row in rows.chunks_exact_mut(line) {
+            if reader.read_row(row).map_err(failed)?.is_none() {
+                return Err(DecodeError::Failed("short PNG decode".into()));
+            }
+        }
+    }
+    // The end of the image data, as `Reader::next_frame` reads it after the last row.
+    let mut past_end = vec![0u8; line];
+    if reader.read_row(&mut past_end).map_err(failed)?.is_some() {
+        return Ok(None);
+    }
+    // 16-bit samples are big endian in the file and native in `image`'s buffers.
+    fn wide(buf: &[u8]) -> Vec<u16> {
+        buf.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect()
+    }
+    use png::BitDepth::{Eight, Sixteen};
+    use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba};
+    Ok(match (colour, depth) {
+        (Grayscale, Eight) => ImageBuffer::from_raw(w, h, buf).map(DynamicImage::ImageLuma8),
+        (GrayscaleAlpha, Eight) => ImageBuffer::from_raw(w, h, buf).map(DynamicImage::ImageLumaA8),
+        (Rgb, Eight) => ImageBuffer::from_raw(w, h, buf).map(DynamicImage::ImageRgb8),
+        (Rgba, Eight) => ImageBuffer::from_raw(w, h, buf).map(DynamicImage::ImageRgba8),
+        (Grayscale, Sixteen) => {
+            ImageBuffer::from_raw(w, h, wide(&buf)).map(DynamicImage::ImageLuma16)
+        }
+        (GrayscaleAlpha, Sixteen) => {
+            ImageBuffer::from_raw(w, h, wide(&buf)).map(DynamicImage::ImageLumaA16)
+        }
+        (Rgb, Sixteen) => ImageBuffer::from_raw(w, h, wide(&buf)).map(DynamicImage::ImageRgb16),
+        (Rgba, Sixteen) => ImageBuffer::from_raw(w, h, wide(&buf)).map(DynamicImage::ImageRgba16),
+        _ => None,
+    })
 }
 
 /// What rawler made of a RAW file ([`decode_raw_preview`]): every outcome kept apart, none collapsed into another
@@ -579,6 +685,18 @@ pub fn decode_raw_preview(
     probe: &ProbeRecord,
     min_long: u32,
 ) -> Result<(RgbImage, u32), DecodeError> {
+    decode_raw_preview_with(bytes, probe, min_long, &|| false)
+}
+
+/// [`decode_raw_preview`] with a stop check: the decode of the probe's embedded JPEG calls it as
+/// [`decode_jpeg_with`] does and ends with [`DecodeError::Cancelled`] once it returns true; it is asked once more
+/// before rawler is tried (rawler itself runs in one call).
+pub fn decode_raw_preview_with(
+    bytes: &[u8],
+    probe: &ProbeRecord,
+    min_long: u32,
+    stop: &dyn Fn() -> bool,
+) -> Result<(RgbImage, u32), DecodeError> {
     if let Some(t) = crate::raw_check::truncation(bytes, probe) {
         return Err(DecodeError::Failed(t.message()));
     }
@@ -587,10 +705,14 @@ pub fn decode_raw_preview(
         && let Some(j) = p.range.slice(bytes)
         && j.starts_with(&[0xFF, 0xD8])
     {
-        match decode_jpeg(j, min_long) {
+        match decode_jpeg_with(j, min_long, stop) {
             Ok(r) => return Ok(r),
+            Err(DecodeError::Cancelled) => return Err(DecodeError::Cancelled),
             Err(e) => jpeg_error = Some(e),
         }
+    }
+    if stop() {
+        return Err(DecodeError::Cancelled);
     }
     let img = match rawler_preview(bytes) {
         RawlerOutcome::Image(i) => i,
@@ -629,8 +751,9 @@ pub fn decode_scaled(
 }
 
 /// [`decode_scaled`] with a stop check: a TIFF decode calls `stop` before each strip or tile and a JPEG decode
-/// every few rows ([`decode_jpeg_with`]), and either ends with [`DecodeError::Cancelled`] once it returns true
-/// (other formats decode in one bounded call and ignore it).
+/// or a PNG decode every few rows ([`decode_jpeg_with`], [`decode_png_with`]; a RAW's embedded JPEG like a JPEG),
+/// and each ends with [`DecodeError::Cancelled`] once it returns true (other formats decode in one bounded call and
+/// ignore it).
 pub fn decode_scaled_with(
     bytes: &[u8],
     probe: &ProbeRecord,
@@ -665,11 +788,12 @@ pub fn decode_scaled_held(
             DecodeSource::Main,
             true,
         ),
-        Format::Png | Format::Gif | Format::Webp | Format::Bmp => {
+        Format::Png => (decode_png_with(bytes, stop)?, 1, DecodeSource::Main, true),
+        Format::Gif | Format::Webp | Format::Bmp => {
             (decode_generic(bytes)?, 1, DecodeSource::Main, true)
         }
         Format::Raw(_) => {
-            let (i, d) = decode_raw_preview(bytes, probe, min_long)?;
+            let (i, d) = decode_raw_preview_with(bytes, probe, min_long, stop)?;
             (i, d, DecodeSource::Preview(PreviewSource::RawPreview), true)
         }
         Format::Heic => {
