@@ -113,7 +113,12 @@ fn scenario_best_copy_offline_keeper_stays_the_keeper() {
     assert_eq!(plan.totals.unavailable, 0);
     let f = plan.files().next().unwrap();
     assert_eq!(f.file, e.copy.0, "the copy on the connected drive is read");
-    assert_eq!(f.source_path, e.copy.2);
+    // A source's root is stored resolved (the macOS runner's temp folder is under /var, a link to /private/var),
+    // so compare what the two paths resolve to.
+    assert_eq!(
+        std::fs::canonicalize(&f.source_path).unwrap(),
+        std::fs::canonicalize(&e.copy.2).unwrap()
+    );
     assert_eq!(f.instead_of.as_ref().map(|k| k.file), Some(e.keeper.0));
     // The unit is still the keeper's: its name and reasons.
     assert_eq!(input.units[f.unit].files[0].file, e.keeper.0);

@@ -546,7 +546,13 @@ fn scenario_completion_report_drive_summary_agrees_with_the_report() {
             n(Disposition::Pending)
         );
     }
-    assert_eq!(rep.library.as_deref(), Some(c.library.as_path()));
+    // The summary names the library by its resolved path (the macOS runner's temp folder is under /var, a link
+    // to /private/var), so compare what the two paths resolve to.
+    let resolved = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
+    assert_eq!(
+        rep.library.as_deref().map(resolved),
+        Some(resolved(c.library.as_path()))
+    );
 }
 
 /// The Library's "only on this drive" list is the summary's figure, photo for photo.
