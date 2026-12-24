@@ -226,10 +226,12 @@ fn scenario_scan_control_control_latency_within_budget() {
     println!("control latencies: {lat:?}");
     // On stderr too: `cargo xtask bench` shows a test's stderr and keeps its stdout for the measure lines.
     eprintln!("    control latencies (even trials cancel, odd trials pause): {lat:?}");
-    // The Linux runner measured a p95 near 55 ms where the parent commit measured 21 to 26 ms, only with identical
-    // copies reused (ADR-0144); no Mac shows it unless the catalog writer is slowed down, and then the time is the
-    // flush inside `pause` working through the writer's queue. The release run on CI Linux also measures the scan
-    // with identical files decoded again, as the control, on stderr and outside the budget.
+    // The Linux runner measured a p95 of 44 to 59 ms where the parent commit measured 21 ms, only with identical
+    // copies reused (ADR-0144). The cause was a PNG decode that no pause or cancel reached (ADR-0153): the corpus'
+    // second drive holds 2 to 4 megapixel PNGs among byte copies of the first, and with the copies costing nothing
+    // the scan spends its time there in those decodes, so a pause at that file count lands in one (docs/performance.md,
+    // "Control latency"). The release run on CI Linux still measures the scan with identical files decoded again,
+    // as the control, on stderr and outside the budget.
     if cfg!(target_os = "linux") && !cfg!(debug_assertions) && std::env::var_os("CI").is_some() {
         let opts = ScanOptions {
             reuse_identical: false,
@@ -321,7 +323,7 @@ fn control_latencies_with(trials: usize, readers: bool, opts: &ScanOptions) -> V
             let before = e.s().catalog().writer().stats();
             e.s().pause().expect("pause");
             let (call, after) = (t.elapsed(), e.s().catalog().writer().stats());
-            // What the call itself waited for: the flush of the rows that were queued (see the budget test).
+            // What the call itself waited for: the flush of the rows that were queued (under 1.5 ms on a runner).
             eprintln!(
                 "    trial {trial}: pause returned after {call:?}, having flushed {} rows",
                 after.rows_committed - before.rows_committed
